@@ -1,0 +1,17 @@
+node_modules/
+.git/
+.venv/
+.vscode/
+.idea/
+data/
+scratch/
+legacy/
+hermes/
+zen.env
+security.env
+.env
+.env.*
+*.log
+*.pid
+*.bak
+*.backup

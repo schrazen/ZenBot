@@ -3,7 +3,7 @@ const { splitMessage } = require('../utils/chunker');
 const logger = require('../utils/logger');
 
 class MessageHandler {
-    constructor({ config, llmManager, memoryManager, commandHandler, channelHistory, client, ownerAvailability, studyService, workspaceService, selfUpgradeService, reminderService, webSearchService, goalService, automationService }) {
+    constructor({ config, llmManager, memoryManager, commandHandler, channelHistory, client, ownerAvailability, studyService, workspaceService, selfUpgradeService, reminderService, webSearchService, goalService, automationService, pcBridgeServer }) {
         this.config = config;
         this.llmManager = llmManager;
         this.memoryManager = memoryManager;
@@ -18,6 +18,7 @@ class MessageHandler {
         this.webSearchService = webSearchService;
         this.goalService = goalService;
         this.automationService = automationService;
+        this.pcBridgeServer = pcBridgeServer;
         this.processedMessageIds = new Set();
         this.showTokens = false;
     }
@@ -621,6 +622,8 @@ class MessageHandler {
                 } catch (e) {}
             };
 
+            const sentFilesInTurn = new Set();
+
             if (useAgentLoop) {
                 const { getToolsForQuery, executeTool } = require('../services/llm/toolDefinitions');
                 const { groqTools, geminiTools } = getToolsForQuery(effectiveQuery, { isDM, isOwner });
@@ -641,6 +644,8 @@ class MessageHandler {
                         ownerAvailability: this.ownerAvailability,
                         memoryManager: this.memoryManager,
                         botProfileService: this.commandHandler?.botProfileService,
+                        pcBridgeServer: this.pcBridgeServer,
+                        sentFilesInTurn,
                         client: this.client,
                         userId: message.author.id,
                         username: message.author.username,
@@ -651,6 +656,28 @@ class MessageHandler {
                 });
             } else {
                 response = await this.llmManager.chat(messages, { onDelta: onStreamDelta });
+            }
+
+            // Suppress redundant text notification in DM if send_file_to_owner already delivered the file + caption cleanly
+            const executedList = Array.isArray(response.executedTools) ? response.executedTools : [];
+            const fileDeliveryOnlyTools = new Set(['find_files', 'list_directory', 'unlock_tools', 'send_file_to_owner']);
+            const sentFileCleanly = isDM &&
+                !this.showTokens &&
+                !learnedPref &&
+                !rememberedInline &&
+                executedList.some(t => t.name === 'send_file_to_owner' && t.result?.success && t.result?.suppressTextNotification) &&
+                executedList.every(t => fileDeliveryOnlyTools.has(t.name) && !t.result?.error);
+
+            if (sentFileCleanly) {
+                if (progressMsg) {
+                    try { await progressMsg.delete(); } catch (e) {}
+                    progressMsg = null;
+                }
+                const historyUserTurn = isOwner ? userQuery : `${speakerName}: ${userQuery}`;
+                this.memoryManager.recordTurn(message.channel.id, 'user', historyUserTurn, { isDM });
+                this.memoryManager.recordTurn(message.channel.id, 'assistant', (response.content || 'Sent requested file to DM.').trim(), { isDM });
+                logger.success(`Delivered file via send_file_to_owner without duplicate DM text reply (${response.provider}).`);
+                return;
             }
 
             let replyText = (response.content || '').trim();
@@ -790,6 +817,8 @@ class MessageHandler {
                             ownerAvailability: this.ownerAvailability,
                             memoryManager: this.memoryManager,
                             botProfileService: this.commandHandler?.botProfileService,
+                            pcBridgeServer: this.pcBridgeServer,
+                            sentFilesInTurn,
                             client: this.client,
                             userId: message.author.id,
                             username: message.author.username,

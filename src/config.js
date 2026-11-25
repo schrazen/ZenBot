@@ -224,6 +224,25 @@ const config = {
         enabled: (process.env.ALLOW_AUTONOMY || 'true').toLowerCase() === 'true'
     },
 
+    // Cloud Deployment & Encrypted PC Companion Bridge
+    deployment: (() => {
+        const mode = (process.env.DEPLOYMENT_MODE || 'local').trim().toLowerCase() === 'cloud' ? 'cloud' : 'local';
+        const isCloud = mode === 'cloud';
+        const bridgeSecret = (process.env.PC_BRIDGE_SECRET || '').trim();
+        const healthPortRaw = process.env.HEALTH_PORT ?? process.env.PORT ?? (isCloud ? '3000' : '0');
+        const parsedPort = parseInt(healthPortRaw, 10);
+        return {
+            mode,
+            isCloud,
+            healthPort: !isNaN(parsedPort) && parsedPort > 0 ? parsedPort : 0,
+            healthHost: (process.env.HEALTH_HOST || (isCloud ? '0.0.0.0' : '127.0.0.1')).trim(),
+            bridgeEnabled: (process.env.PC_BRIDGE_ENABLED || (isCloud && bridgeSecret.length >= 24 ? 'true' : 'false')).trim().toLowerCase() === 'true',
+            bridgeSecret,
+            bridgePath: (process.env.PC_BRIDGE_PATH || '/bridge').trim(),
+            bridgeUrl: (process.env.PC_BRIDGE_URL || '').trim()
+        };
+    })(),
+
     // Mutable Runtime Lifecycle State (standby, shutdown, etc.)
     runtime: {
         standbyMode: false,

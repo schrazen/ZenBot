@@ -1,0 +1,35 @@
+[Unit]
+Description=ZenBot 24/7 Cloud Brain Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zenbot
+Group=zenbot
+WorkingDirectory=/opt/zenbot
+Environment=NODE_ENV=production
+Environment=DEPLOYMENT_MODE=cloud
+Environment=HEALTH_HOST=127.0.0.1
+Environment=HEALTH_PORT=3000
+EnvironmentFile=-/opt/zenbot/zen.env
+EnvironmentFile=-/opt/zenbot/security.env
+ExecStart=/usr/bin/node /opt/zenbot/index.js
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+# Security & Resource Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/zenbot/data
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zenbot
+
+[Install]
+WantedBy=multi-user.target

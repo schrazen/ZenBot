@@ -22,6 +22,21 @@ const HIGH_SECURITY_TOOLS = new Set([
     'control_bot_lifecycle'
 ]);
 
+const CLOUD_BLOCKED_TOOLS = new Set([
+    'write_file',
+    'edit_file',
+    'propose_self_upgrade',
+    'run_command'
+]);
+
+const VAULT_PROXY_TOOLS = new Set([
+    'read_file',
+    'list_directory',
+    'search_files',
+    'find_files',
+    'send_file_to_owner'
+]);
+
 const toolSpecs = [
     {
         name: 'read_file',
@@ -545,6 +560,7 @@ function inferToolNamesForQuery(query = '', optionsOrExtras = []) {
     const extraCategories = opts.extraCategories || [];
     const isDM = opts.isDM !== undefined ? Boolean(opts.isDM) : true;
     const isOwner = opts.isOwner !== undefined ? Boolean(opts.isOwner) : true;
+    const isCloud = opts.isCloud !== undefined ? Boolean(opts.isCloud) : Boolean(defaultConfig.deployment?.isCloud);
     const dmLockActive = Boolean(defaultConfig.security?.requireDmOnly && !isDM);
 
     const names = new Set(['remember_fact', 'save_preference', 'unlock_tools']);
@@ -555,12 +571,18 @@ function inferToolNamesForQuery(query = '', optionsOrExtras = []) {
             return;
         }
         const list = TOOL_CATEGORIES[cat];
-        if (list) list.forEach(n => names.add(n));
+        if (list) {
+            list.forEach(n => {
+                if (isCloud && CLOUD_BLOCKED_TOOLS.has(n)) return;
+                names.add(n);
+            });
+        }
     };
 
     if (extras.includes('all')) {
         for (const s of toolSpecs) {
             if ((dmLockActive || !isOwner) && HIGH_SECURITY_TOOLS.has(s.name)) continue;
+            if (isCloud && CLOUD_BLOCKED_TOOLS.has(s.name)) continue;
             names.add(s.name);
         }
         return Array.from(names);
@@ -602,7 +624,7 @@ function inferToolNamesForQuery(query = '', optionsOrExtras = []) {
         matchedAny = true;
     }
 
-    if (/\b(?:remind|reminder|alarm|schedule|automate|automation|cron|watch|watcher|monitor|every\s+\d+|daily\s+at|tomorrow|tonight|later)\b/i.test(text)) {
+    if (/\b(?:remind|reminder|alarm|schedule|automate|automation|cron|watch|watcher|watchers|monitor|pasigrainwatcher|every\s+\d+|daily\s+at|tomorrow|tonight|later)\b|\b(?:recent|latest)\s+(?:[\w-]+\s+){0,3}(?:report|update|alerts?|check)\b/i.test(text)) {
         addCategory('scheduling');
         matchedAny = true;
     }
@@ -678,7 +700,7 @@ function getGeminiTools(allowedNames = null) {
 /**
  * Executes a tool by name with arguments against the corresponding service.
  */
-async function executeTool(name, rawArgs, { config, workspaceService, reminderService, webSearchService, automationService, selfUpgradeService, channelHistory, ownerAvailability, memoryManager, botProfileService, client, automationState, channelCheckStats, userId, username, channelId, isDM = false, skipExit = false }) {
+async function executeTool(name, rawArgs, { config, workspaceService, reminderService, webSearchService, automationService, selfUpgradeService, channelHistory, ownerAvailability, memoryManager, botProfileService, pcBridgeServer, sentFilesInTurn, client, automationState, channelCheckStats, userId, username, channelId, isDM = false, skipExit = false }) {
     let args = rawArgs;
     if (typeof args === 'string') {
         try {
@@ -690,10 +712,11 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
     args = args || {};
 
     const secConfig = (config && config.security) ? config : defaultConfig;
+    const isCloud = Boolean(secConfig.deployment?.isCloud);
+    let resolvedUsername = username;
 
     // Multi-factor High-Security Vault Lock on all file, vault, code, upload, and command tools
     if (HIGH_SECURITY_TOOLS.has(name)) {
-        let resolvedUsername = username;
         if (!resolvedUsername && client?.users && userId) {
             try {
                 const fetched = client.users.cache?.get(userId) || await client.users.fetch(userId);
@@ -712,6 +735,26 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
         }
     }
 
+    // Cloud Security Policy: disable host shell commands & code mutations on shared/cloud hosts
+    if (isCloud && CLOUD_BLOCKED_TOOLS.has(name)) {
+        return { error: `🔒 Cloud Security Policy: "${name}" is disabled in DEPLOYMENT_MODE=cloud.` };
+    }
+
+    const runViaBridgeIfCloud = async (op, opArgs) => {
+        if (!isCloud) return null;
+        if (!pcBridgeServer || !pcBridgeServer.isConnected()) {
+            return {
+                __bridgeError: true,
+                error: '💻 Your laptop PC Companion is currently offline. ZenBot is running 24/7 in Cloud Mode; once your laptop turns on, Personal Vault files will reconnect automatically.'
+            };
+        }
+        return await pcBridgeServer.callRemote(op, opArgs, {
+            userId,
+            username: resolvedUsername,
+            isDM
+        });
+    };
+
     try {
         switch (name) {
             case 'web_search': {
@@ -725,6 +768,10 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
             }
 
             case 'read_file': {
+                if (isCloud) {
+                    const remote = await runViaBridgeIfCloud('read_file', { filePath: args.filePath, maxLines: args.maxLines, offset: args.offset });
+                    return remote?.__bridgeError ? { error: remote.error } : remote;
+                }
                 if (!workspaceService) return { error: 'WorkspaceService is not available.' };
                 return await workspaceService.readFile(args.filePath, args.maxLines, args.offset);
             }
@@ -936,23 +983,71 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
             }
 
             case 'list_directory': {
+                if (isCloud) {
+                    const remote = await runViaBridgeIfCloud('list_directory', { dirPath: args.dirPath || args.path || '.', depth: args.depth || 1 });
+                    return remote?.__bridgeError ? { error: remote.error } : remote;
+                }
                 if (!workspaceService) return { error: 'WorkspaceService is not available.' };
                 return await workspaceService.listDirectory(args.dirPath || args.path || '.', args.depth || 1);
             }
 
             case 'search_files': {
+                if (isCloud) {
+                    const remote = await runViaBridgeIfCloud('search_files', { query: args.query, dirPath: args.dirPath || args.path || args.file || '.' });
+                    return remote?.__bridgeError ? { error: remote.error } : remote;
+                }
                 if (!workspaceService) return { error: 'WorkspaceService is not available.' };
                 return await workspaceService.searchFiles(args.query, args.dirPath || args.path || args.file || '.', 20);
             }
 
             case 'find_files': {
+                if (isCloud) {
+                    const remote = await runViaBridgeIfCloud('find_files', { query: args.query, location: args.location || 'all' });
+                    return remote?.__bridgeError ? { error: remote.error } : remote;
+                }
                 if (!workspaceService) return { error: 'WorkspaceService is not available.' };
                 return await workspaceService.findFilesByName(args.query, args.location || 'all', 25);
             }
 
             case 'send_file_to_owner': {
-                if (!workspaceService) return { error: 'WorkspaceService is not available.' };
                 if (!client || !userId) return { error: 'Discord client or owner userId is not available.' };
+
+                const ownerUser = await client.users.fetch(userId);
+                if (!ownerUser) {
+                    return { error: `Could not fetch Discord user ${userId}.` };
+                }
+                if (!secConfig.security.isAuthorizedOwner({ userId: ownerUser.id, username: ownerUser.username })) {
+                    logger.warn(`[SECURITY BLOCK] Recipient mismatch on send_file_to_owner: id=${ownerUser.id}, username=${ownerUser.username}`);
+                    return { error: `🔒 High-Security Vault Lock: Recipient account (${ownerUser.username} / ${ownerUser.id}) failed owner verification.` };
+                }
+
+                if (isCloud) {
+                    const dedupKey = `remote:${args.filePath}`;
+                    if (sentFilesInTurn?.has(dedupKey)) {
+                        return { success: true, alreadySent: true, fileName: path.basename(args.filePath || 'file'), suppressTextNotification: true };
+                    }
+                    const remote = await runViaBridgeIfCloud('fetch_file_bytes', { filePath: args.filePath });
+                    if (remote?.__bridgeError) return { error: remote.error };
+                    if (!remote?.base64 || !remote?.fileName) {
+                        return { error: 'PC Companion returned an empty file payload.' };
+                    }
+                    const fileBuffer = Buffer.from(remote.base64, 'base64');
+                    await ownerUser.send({
+                        content: args.caption ? `${args.caption}\n📎 \`${remote.fileName}\`` : `📎 **File from your PC:** \`${remote.fileName}\``,
+                        files: [{ attachment: fileBuffer, name: remote.fileName }]
+                    });
+                    sentFilesInTurn?.add(dedupKey);
+                    return {
+                        success: true,
+                        fileName: remote.fileName,
+                        sizeBytes: remote.sizeBytes || fileBuffer.length,
+                        deliveredToDM: userId,
+                        viaBridge: true,
+                        suppressTextNotification: true
+                    };
+                }
+
+                if (!workspaceService) return { error: 'WorkspaceService is not available.' };
 
                 const fullPath = workspaceService.resolveReadPath(args.filePath);
                 if (!fs.existsSync(fullPath)) {
@@ -967,26 +1062,23 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                     return { error: `File "${path.basename(fullPath)}" is ${(stat.size / (1024 * 1024)).toFixed(2)} MB, which exceeds Discord's 25 MB upload limit.` };
                 }
 
-                const ownerUser = await client.users.fetch(userId);
-                if (!ownerUser) {
-                    return { error: `Could not fetch Discord user ${userId}.` };
-                }
-                if (!secConfig.security.isAuthorizedOwner({ userId: ownerUser.id, username: ownerUser.username })) {
-                    logger.warn(`[SECURITY BLOCK] Recipient mismatch on send_file_to_owner: id=${ownerUser.id}, username=${ownerUser.username}`);
-                    return { error: `🔒 High-Security Vault Lock: Recipient account (${ownerUser.username} / ${ownerUser.id}) failed owner verification.` };
+                const fileName = path.basename(fullPath);
+                if (sentFilesInTurn?.has(fullPath)) {
+                    return { success: true, alreadySent: true, fileName, suppressTextNotification: true };
                 }
 
-                const fileName = path.basename(fullPath);
                 await ownerUser.send({
                     content: args.caption ? `${args.caption}\n📎 \`${fileName}\`` : `📎 **File from your PC:** \`${fileName}\``,
                     files: [fullPath]
                 });
+                sentFilesInTurn?.add(fullPath);
 
                 return {
                     success: true,
                     fileName,
                     sizeBytes: stat.size,
-                    deliveredToDM: userId
+                    deliveredToDM: userId,
+                    suppressTextNotification: true
                 };
             }
 
@@ -1152,7 +1244,9 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         name: a.name,
                         schedule: a.scheduleStr,
                         nextRun: new Date(a.scheduleMeta?.nextRun || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                        lastStatus: a.lastStatus
+                        lastRun: a.lastRun ? new Date(a.lastRun).toLocaleString() : 'Never',
+                        lastStatus: a.lastStatus,
+                        lastResult: a.lastResult ? String(a.lastResult).slice(0, 400) : null
                     }))
                 };
             }
@@ -1173,13 +1267,19 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                 if (rawCats.includes('all')) {
                     toolSpecs.forEach(s => {
                         if (dmLockActive && HIGH_SECURITY_TOOLS.has(s.name)) return;
+                        if (isCloud && CLOUD_BLOCKED_TOOLS.has(s.name)) return;
                         unlockedSet.add(s.name);
                     });
                 } else {
                     for (const cat of rawCats) {
                         if (dmLockActive && (cat === 'files' || cat === 'code_edit')) continue;
                         const list = TOOL_CATEGORIES[cat];
-                        if (list) list.forEach(n => unlockedSet.add(n));
+                        if (list) {
+                            list.forEach(n => {
+                                if (isCloud && CLOUD_BLOCKED_TOOLS.has(n)) return;
+                                unlockedSet.add(n);
+                            });
+                        }
                     }
                 }
                 const unlockedToolNames = Array.from(unlockedSet);

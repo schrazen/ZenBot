@@ -2,6 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+const { writeJsonAtomicSync } = require('../utils/atomicWrite');
+const lifecycle = require('../utils/lifecycle');
 const logger = require('../utils/logger');
 
 class SelfUpgradeService {
@@ -34,9 +36,7 @@ class SelfUpgradeService {
 
     save() {
         try {
-            const dir = path.dirname(this.storagePath);
-            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-            fs.writeFileSync(this.storagePath, JSON.stringify(this.proposals, null, 2), 'utf8');
+            writeJsonAtomicSync(this.storagePath, this.proposals);
         } catch (err) {
             logger.error(`SelfUpgradeService: Failed to save proposals: ${err.message}`);
         }
@@ -147,10 +147,13 @@ class SelfUpgradeService {
             );
 
         for (const prop of list.slice(0, 3)) {
+            const safeReason = String(prop.reason || 'Enhance capability / fix bug').slice(0, 200);
+            const safeDiff = String(prop.diffPreview || '+ (content update)').slice(0, 700);
+            const fieldVal = `**Reason:** ${safeReason}\n\`\`\`diff\n${safeDiff}\n\`\`\``;
             embed.addFields(
                 {
-                    name: `📄 File: \`${prop.filePath}\` (${prop.operation.toUpperCase()} • ID: \`${prop.id}\`)`,
-                    value: `**Reason:** ${prop.reason || 'Enhance capability / fix bug'}\n\`\`\`diff\n${prop.diffPreview || '+ (content update)'}\n\`\`\``,
+                    name: `📄 File: \`${prop.filePath}\` (${prop.operation.toUpperCase()} • ID: \`${prop.id}\`)`.slice(0, 250),
+                    value: fieldVal.length > 1020 ? fieldVal.slice(0, 1015) + '…' : fieldVal,
                     inline: false
                 }
             );
@@ -317,23 +320,21 @@ class SelfUpgradeService {
 
         this.save();
 
-        // If changes were applied successfully, schedule an automatic background restart
-        // so the running Node.js process picks up the new code without manual intervention.
-        if (applied.length > 0) {
+        // If changes were applied successfully locally, schedule a clean process restart via lifecycle.js
+        // (avoids taskkill /t killing the restart child mid-flight; skipped in cloud sandbox or tests)
+        if (applied.length > 0 && !this.config?.deployment?.isCloud && !this.config?.runtime?.disableAutoRestart) {
             setTimeout(() => {
                 try {
-                    const ctlScript = path.join(this.workspaceService.rootDir, 'scripts', 'ctl.js');
-                    if (fs.existsSync(ctlScript)) {
-                        const child = exec(`node "${ctlScript}" restart bg`, {
-                            cwd: this.workspaceService.rootDir,
-                            windowsHide: true
-                        });
-                        logger.info(`SelfUpgradeService: Scheduled background bot restart to activate upgraded code.`);
-                    }
+                    lifecycle.scheduleRestart(this.config, {
+                        client: this.client,
+                        rootDir: this.workspaceService.rootDir,
+                        delayMs: 500
+                    });
+                    logger.info('SelfUpgradeService: Scheduled clean process restart to activate upgraded code.');
                 } catch (restartErr) {
                     logger.warn(`SelfUpgradeService: Auto-restart attempt warning: ${restartErr.message}`);
                 }
-            }, 2500);
+            }, 2000);
         }
 
         return {

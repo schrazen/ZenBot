@@ -15,6 +15,7 @@ const GoalService = require('./services/goalService');
 const AutomationService = require('./services/automationService');
 const MessageQueueService = require('./services/messageQueueService');
 const SelfUpgradeService = require('./services/selfUpgradeService');
+const { PcBridgeServer } = require('./services/pcBridgeServer');
 const { registerSlashCommands } = require('./handlers/slashCommands');
 const logger = require('./utils/logger');
 
@@ -95,6 +96,12 @@ class ZenBot {
         });
         this.goalService.automationService = this.automationService;
         this.messageQueueService = new MessageQueueService(1800);
+        this.pcBridgeServer = new PcBridgeServer({
+            config: this.config,
+            ownerAvailability: this.ownerAvailability
+        });
+        this.gatewayWatchdog = null;
+        this._unhealthyTicks = 0;
 
         this.commandHandler = new CommandHandler({
             config: this.config,
@@ -110,6 +117,7 @@ class ZenBot {
             webSearchService: this.webSearchService,
             goalService: this.goalService,
             automationService: this.automationService,
+            pcBridgeServer: this.pcBridgeServer,
             client: this.client
         });
 
@@ -127,6 +135,7 @@ class ZenBot {
             webSearchService: this.webSearchService,
             goalService: this.goalService,
             automationService: this.automationService,
+            pcBridgeServer: this.pcBridgeServer,
             client: this.client
         });
 
@@ -151,8 +160,13 @@ class ZenBot {
             this.reminderService.start(this.client);
             this.automationService.start(this.client);
             this.automationService.markEventsHooked?.();
-            this.ownerAvailability.startHardwareMonitor?.();
+            if (!this.config?.deployment?.isCloud) {
+                this.ownerAvailability.startHardwareMonitor?.();
+            } else {
+                logger.info('Cloud mode active: host shell & source mutations disabled; awaiting PC Companion telemetry.');
+            }
             this.ownerAvailability.syncRecentActivityFromGuilds(this.client).catch(() => {});
+            this._startGatewayWatchdog();
 
             if (!this.botProfileService.getProfile().bio) {
                 this.botProfileService.fetchBio(this.config.discord.token).catch(() => {});
@@ -238,17 +252,48 @@ class ZenBot {
         });
     }
 
+    _startGatewayWatchdog() {
+        if (this.gatewayWatchdog) clearInterval(this.gatewayWatchdog);
+        this._unhealthyTicks = 0;
+        this.gatewayWatchdog = setInterval(() => {
+            if (this.config?.runtime?.shuttingDown || this.config?.runtime?.standbyMode) return;
+            const wsStatus = this.client?.ws?.status;
+            // Status.Ready === 0 in discord.js
+            if (wsStatus !== 0) {
+                this._unhealthyTicks += 1;
+                logger.warn(`Gateway Watchdog: WebSocket status=${wsStatus} (unhealthy checks: ${this._unhealthyTicks}/5)`);
+                if (this._unhealthyTicks >= 5) {
+                    logger.error('Gateway Watchdog: Discord connection stalled >5m. Exiting cleanly for supervisor auto-restart.');
+                    process.exit(1);
+                }
+            } else {
+                this._unhealthyTicks = 0;
+            }
+        }, 60 * 1000);
+        if (typeof this.gatewayWatchdog.unref === 'function') this.gatewayWatchdog.unref();
+    }
+
     async start() {
         if (!this.config.discord.token) {
-            throw new Error('DISCORD_TOKEN is missing in zen.env!');
+            throw new Error('DISCORD_TOKEN is missing in environment / zen.env!');
         }
 
-        logger.info('Logging into Discord...');
+        if (this.pcBridgeServer && (this.config.deployment?.healthPort > 0 || this.config.deployment?.isCloud)) {
+            await this.pcBridgeServer.start().catch((err) => {
+                logger.warn(`Health/PC Bridge server failed to start: ${err.message}`);
+            });
+        }
+
+        logger.info(`Logging into Discord (${this.config.deployment?.isCloud ? 'CLOUD' : 'LOCAL'} mode)...`);
         await this.client.login(this.config.discord.token);
     }
 
     async stop() {
         logger.info('Shutting down ZenBot gracefully...');
+        if (this.gatewayWatchdog) {
+            clearInterval(this.gatewayWatchdog);
+            this.gatewayWatchdog = null;
+        }
         if (this.ownerAvailability) {
             this.ownerAvailability.stopHardwareMonitor?.();
         }
@@ -257,6 +302,9 @@ class ZenBot {
         }
         if (this.automationService) {
             this.automationService.stop();
+        }
+        if (this.pcBridgeServer) {
+            await this.pcBridgeServer.stop().catch(() => {});
         }
         this.client.destroy();
         process.exit(0);

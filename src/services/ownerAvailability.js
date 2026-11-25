@@ -136,6 +136,24 @@ class OwnerAvailabilityService {
     }
 
     /**
+     * Updates hardware idle state pushed remotely by the authenticated laptop PC Companion Bridge.
+     */
+    updateRemoteHardwareIdle(idleMs) {
+        const ms = Number(idleMs);
+        if (isNaN(ms) || ms < 0) return;
+        const now = Date.now();
+        this.hardwareState = {
+            idleMs: ms,
+            lastInputAt: now - ms,
+            updatedAt: now,
+            source: 'pc_bridge'
+        };
+        if (ms < 60 * 1000 && (now - ms) > (this.data.last_seen_timestamp || 0)) {
+            this.data.last_seen_timestamp = now - ms;
+        }
+    }
+
+    /**
      * Returns list of configured owner Discord IDs (fail-closed, respects security.env).
      */
     getOwnerIds() {
@@ -1066,8 +1084,8 @@ class OwnerAvailabilityService {
                     value: this.hardwareState?.updatedAt
                         ? (this.hardwareState.idleMs < 60000
                             ? `Active (${Math.round(this.hardwareState.idleMs / 1000)}s idle)`
-                            : `Idle ${Math.floor(this.hardwareState.idleMs / 60000)}m`)
-                        : (process.platform === 'win32' ? 'Initializing...' : 'N/A (non-Windows)'),
+                            : `Idle ${Math.floor(this.hardwareState.idleMs / 60000)}m`) + (this.hardwareState.source === 'pc_bridge' ? ' (via PC Bridge)' : '')
+                        : (process.platform === 'win32' ? 'Initializing...' : 'Remote (PC Bridge offline)'),
                     inline: true
                 }
             )

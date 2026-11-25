@@ -6,7 +6,7 @@ const lifecycle = require('../utils/lifecycle');
 const logger = require('../utils/logger');
 
 class CommandHandler {
-    constructor({ config, llmManager, memoryManager, channelHistory, ownerAvailability, studyService, botProfileService, workspaceService, selfUpgradeService, reminderService, webSearchService, goalService, automationService, client }) {
+    constructor({ config, llmManager, memoryManager, channelHistory, ownerAvailability, studyService, botProfileService, workspaceService, selfUpgradeService, reminderService, webSearchService, goalService, automationService, pcBridgeServer, client }) {
         this.config = config;
         this.llmManager = llmManager;
         this.memoryManager = memoryManager;
@@ -20,6 +20,7 @@ class CommandHandler {
         this.webSearchService = webSearchService;
         this.goalService = goalService;
         this.automationService = automationService;
+        this.pcBridgeServer = pcBridgeServer;
         this.client = client;
     }
 
@@ -437,6 +438,19 @@ class CommandHandler {
                         .map(([name, p]) => `[${p.configured ? 'READY' : 'OFF'}] ${name}`)
                         .join('\n'),
                     inline: true
+                },
+                {
+                    name: 'Host & PC Companion',
+                    value: (
+                        `• Host Mode: **${this.config?.deployment?.isCloud ? 'CLOUD 24/7' : 'LOCAL PC'}**\n` +
+                        `• Lifecycle State: **${this.config?.runtime?.standbyMode ? 'STANDBY (Paused)' : 'ONLINE'}**\n` +
+                        `• PC Companion: ${this.config?.deployment?.isCloud
+                            ? (this.pcBridgeServer?.isConnected()
+                                ? `🟢 **Connected** (${this.pcBridgeServer.getStatus().deviceName})`
+                                : '⚪ **Offline** (Vault unavailable while laptop is off)')
+                            : '💻 **Local Native**'}`
+                    ),
+                    inline: false
                 },
                 {
                     name: 'Context, Persona & Knowledge',
@@ -2212,14 +2226,32 @@ class CommandHandler {
     // WORKSPACE HANDS & SAFE SHELL COMMANDS
     // ==========================================
 
+    async _runVaultReadCommand(message, op, args) {
+        if (this.config?.deployment?.isCloud) {
+            if (!this.pcBridgeServer || !this.pcBridgeServer.isConnected()) {
+                throw new Error('Laptop PC Companion is offline right now (ZenBot is running in Cloud Mode).');
+            }
+            const isDM = !message.guild || (typeof message.channel?.isDMBased === 'function' && message.channel.isDMBased());
+            return await this.pcBridgeServer.callRemote(op, args, {
+                userId: message.author.id,
+                username: message.author.username,
+                isDM
+            });
+        }
+        if (!this.workspaceService) throw new Error('WorkspaceService is not initialized.');
+        if (op === 'read_file') return await this.workspaceService.readFile(args.filePath, args.maxLines);
+        if (op === 'list_directory') return await this.workspaceService.listDirectory(args.dirPath, args.depth);
+        if (op === 'search_files') return await this.workspaceService.searchFiles(args.query, args.dirPath);
+        throw new Error(`Unsupported operation: ${op}`);
+    }
+
     async cmdReadFile(message, args) {
-        if (!this.workspaceService) return await message.reply('WorkspaceService is not initialized.');
         const filePath = args[0];
         if (!filePath) return await message.reply('Usage: `!readfile <path> [lines]` (e.g. `!readfile package.json`)');
 
         const maxLines = parseInt(args[1], 10) || 80;
         try {
-            const file = await this.workspaceService.readFile(filePath, maxLines);
+            const file = await this._runVaultReadCommand(message, 'read_file', { filePath, maxLines });
             let output = `📄 **File:** \`${file.path}\` (${file.totalLines} lines total, showing lines ${file.startLine}-${file.endLine})\n\`\`\`\n${file.content}\n\`\`\``;
             if (file.truncated) {
                 output += `\n_...more lines remaining. Use offset or higher limit to read._`;
@@ -2234,6 +2266,9 @@ class CommandHandler {
     }
 
     async cmdWriteFile(message, args, argText) {
+        if (this.config?.deployment?.isCloud) {
+            return await message.reply('🔒 **Cloud Security Policy:** File writes are disabled in `DEPLOYMENT_MODE=cloud`.');
+        }
         if (!this.workspaceService) return await message.reply('WorkspaceService is not initialized.');
         const filePath = args[0];
         if (!filePath) return await message.reply('Usage: `!writefile <path> <content>`');
@@ -2250,6 +2285,9 @@ class CommandHandler {
     }
 
     async cmdEditFile(message, argText) {
+        if (this.config?.deployment?.isCloud) {
+            return await message.reply('🔒 **Cloud Security Policy:** File edits are disabled in `DEPLOYMENT_MODE=cloud`.');
+        }
         if (!this.workspaceService) return await message.reply('WorkspaceService is not initialized.');
         const parts = argText.split('|||').map(s => s.trim());
         if (parts.length < 3) {
@@ -2266,12 +2304,11 @@ class CommandHandler {
     }
 
     async cmdListDir(message, args) {
-        if (!this.workspaceService) return await message.reply('WorkspaceService is not initialized.');
         const dirPath = args[0] || '.';
         const depth = parseInt(args[1], 10) || 1;
 
         try {
-            const res = await this.workspaceService.listDirectory(dirPath, depth);
+            const res = await this._runVaultReadCommand(message, 'list_directory', { dirPath, depth });
             let formatted = `📁 **Directory:** \`${res.directory}\` (${res.entries.length} items)\n\`\`\`\n`;
             for (const entry of res.entries) {
                 const icon = entry.type === 'dir' ? '[DIR] ' : '      ';
@@ -2289,13 +2326,12 @@ class CommandHandler {
     }
 
     async cmdSearch(message, args, argText) {
-        if (!this.workspaceService) return await message.reply('WorkspaceService is not initialized.');
         const query = args[0];
         if (!query) return await message.reply('Usage: `!search <query> [dirPath]` (e.g. `!search ReminderService`)');
 
         const dirPath = args[1] || '.';
         try {
-            const res = await this.workspaceService.searchFiles(query, dirPath);
+            const res = await this._runVaultReadCommand(message, 'search_files', { query, dirPath });
             if (res.matches.length === 0) {
                 return await message.reply(`No matches found for "${query}".`);
             }
@@ -2312,6 +2348,9 @@ class CommandHandler {
     }
 
     async cmdRun(message, argText) {
+        if (this.config?.deployment?.isCloud) {
+            return await message.reply('🔒 **Cloud Security Policy:** Terminal command execution is disabled in `DEPLOYMENT_MODE=cloud`.');
+        }
         if (!this.workspaceService) return await message.reply('WorkspaceService is not initialized.');
         if (!argText || !argText.trim()) {
             return await message.reply('Usage: `!run <command>` (e.g. `!run git status` or `!run node -v`)');
@@ -3084,6 +3123,7 @@ class CommandHandler {
                 const res = await executeTool('send_file_to_owner', { filePath }, {
                     config: this.config,
                     workspaceService: this.workspaceService,
+                    pcBridgeServer: this.pcBridgeServer,
                     client: this.client,
                     userId: interaction.user.id,
                     username: interaction.user.username,
