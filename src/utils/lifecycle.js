@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const logger = require('./logger');
@@ -90,13 +91,53 @@ function applyWakeMode(config, { client = null, botProfileService = null } = {})
     };
 }
 
-function _stopServices({ ownerAvailability, reminderService, automationService }) {
+function _stopServices({ ownerAvailability, reminderService, automationService, pcBridgeServer }) {
     try { ownerAvailability?.stopHardwareMonitor?.(); } catch (e) {}
     try { reminderService?.stop?.(); } catch (e) {}
     try { automationService?.stop?.(); } catch (e) {}
+    try { pcBridgeServer?.stop?.(); } catch (e) {}
 }
 
-function scheduleShutdown(config, { client = null, rootDir = null, ownerAvailability = null, reminderService = null, automationService = null, withMaintenance = false, reason = null, delayMs = 1500, skipExit = false } = {}) {
+function writeRestartNotice(dataDir, { channelId = null, userId = null, reason = null } = {}) {
+    if (!dataDir || (!channelId && !userId)) return null;
+    try {
+        if (!fs.existsSync(dataDir)) {
+            fs.mkdirSync(dataDir, { recursive: true });
+        }
+        const noticePath = path.join(dataDir, 'restart_notice.json');
+        const payload = {
+            channelId: channelId || null,
+            userId: userId || null,
+            reason: reason || 'Manual restart requested by Lance',
+            ts: Date.now()
+        };
+        fs.writeFileSync(noticePath, JSON.stringify(payload, null, 2), 'utf8');
+        return payload;
+    } catch (e) {
+        logger.warn(`Failed to write restart_notice.json: ${e.message}`);
+        return null;
+    }
+}
+
+function consumeRestartNotice(dataDir, maxAgeMs = 180000) {
+    if (!dataDir) return null;
+    const noticePath = path.join(dataDir, 'restart_notice.json');
+    if (!fs.existsSync(noticePath)) return null;
+    try {
+        const raw = fs.readFileSync(noticePath, 'utf8');
+        fs.unlinkSync(noticePath);
+        const parsed = JSON.parse(raw);
+        if (!parsed || !parsed.ts || (Date.now() - parsed.ts) > maxAgeMs) {
+            return null;
+        }
+        return parsed;
+    } catch (e) {
+        try { fs.unlinkSync(noticePath); } catch (unlinkErr) {}
+        return null;
+    }
+}
+
+function scheduleShutdown(config, { client = null, rootDir = null, ownerAvailability = null, reminderService = null, automationService = null, pcBridgeServer = null, withMaintenance = false, reason = null, delayMs = 1500, skipExit = false } = {}) {
     if (config) {
         config.runtime = config.runtime || {};
         config.runtime.shuttingDown = true;
@@ -108,22 +149,26 @@ function scheduleShutdown(config, { client = null, rootDir = null, ownerAvailabi
 
     if (!skipExit) {
         const t = setTimeout(() => {
-            _stopServices({ ownerAvailability, reminderService, automationService });
+            _stopServices({ ownerAvailability, reminderService, automationService, pcBridgeServer });
             try { client?.destroy?.(); } catch (e) {}
-            if (withMaintenance) {
-                try {
-                    const child = spawn('node', ['scripts/maintenance-mode.js', '--reason', maintReason], {
-                        cwd: workDir,
-                        detached: true,
-                        stdio: 'ignore',
-                        windowsHide: true
-                    });
-                    child.unref();
-                } catch (e) {
-                    logger.error(`Failed to launch standalone maintenance responder: ${e.message}`);
+            const finalize = setTimeout(() => {
+                if (withMaintenance) {
+                    try {
+                        const maintScript = path.join(workDir, 'scripts', 'maintenance-mode.js');
+                        const child = spawn(process.execPath, [maintScript, '--reason', maintReason], {
+                            cwd: workDir,
+                            detached: true,
+                            stdio: 'ignore',
+                            windowsHide: true
+                        });
+                        child.unref();
+                    } catch (e) {
+                        logger.error(`Failed to launch standalone maintenance responder: ${e.message}`);
+                    }
                 }
-            }
-            process.exit(0);
+                process.exit(0);
+            }, 250);
+            if (typeof finalize.unref === 'function') finalize.unref();
         }, delayMs);
         if (typeof t.unref === 'function') t.unref();
     }
@@ -137,31 +182,50 @@ function scheduleShutdown(config, { client = null, rootDir = null, ownerAvailabi
     };
 }
 
-function scheduleRestart(config, { client = null, rootDir = null, ownerAvailability = null, reminderService = null, automationService = null, delayMs = 1500, skipExit = false } = {}) {
+function scheduleRestart(config, { client = null, rootDir = null, ownerAvailability = null, reminderService = null, automationService = null, pcBridgeServer = null, notifyChannelId = null, notifyUserId = null, restartReason = null, delayMs = 1500, skipExit = false } = {}) {
     if (config) {
         config.runtime = config.runtime || {};
         config.runtime.shuttingDown = true;
     }
 
     const workDir = rootDir || config?.paths?.root || path.resolve(__dirname, '../..');
+    const dataDir = config?.paths?.data || path.join(workDir, 'data');
     logger.info('ZenBot process restart scheduled by owner...');
+
+    if (notifyChannelId || notifyUserId) {
+        writeRestartNotice(dataDir, {
+            channelId: notifyChannelId,
+            userId: notifyUserId,
+            reason: restartReason || 'Manual restart requested by Lance'
+        });
+    }
 
     if (!skipExit) {
         const t = setTimeout(() => {
-            _stopServices({ ownerAvailability, reminderService, automationService });
+            _stopServices({ ownerAvailability, reminderService, automationService, pcBridgeServer });
             try { client?.destroy?.(); } catch (e) {}
-            try {
-                const child = spawn('node', ['index.js'], {
-                    cwd: workDir,
-                    detached: true,
-                    stdio: 'ignore',
-                    windowsHide: true
-                });
-                child.unref();
-            } catch (e) {
-                logger.error(`Failed to spawn restarted ZenBot process: ${e.message}`);
-            }
-            process.exit(0);
+            const spawnTimer = setTimeout(() => {
+                try {
+                    const entryScript = path.join(workDir, 'index.js');
+                    const child = spawn(process.execPath, [entryScript], {
+                        cwd: workDir,
+                        detached: true,
+                        stdio: 'ignore',
+                        windowsHide: true
+                    });
+                    if (child.pid) {
+                        try {
+                            if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+                            fs.writeFileSync(path.join(dataDir, 'zenbot.pid'), String(child.pid), 'utf8');
+                        } catch (pidErr) {}
+                    }
+                    child.unref();
+                } catch (e) {
+                    logger.error(`Failed to spawn restarted ZenBot process: ${e.message}`);
+                }
+                process.exit(0);
+            }, 250);
+            if (typeof spawnTimer.unref === 'function') spawnTimer.unref();
         }, delayMs);
         if (typeof t.unref === 'function') t.unref();
     }
@@ -178,5 +242,6 @@ module.exports = {
     applyMaintenanceMode,
     applyWakeMode,
     scheduleShutdown,
-    scheduleRestart
+    scheduleRestart,
+    consumeRestartNotice
 };

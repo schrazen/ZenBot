@@ -296,9 +296,11 @@ class CommandHandler {
                 return await this.cmdLifecycle(message, 'wake', argText);
             case 'shutdown':
             case 'turnoff':
-            case 'poweroff':
+            case 'poweroff': {
                 if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can shut down ZenBot.');
-                return await this.cmdLifecycle(message, 'shutdown', argText);
+                const isFullOffline = /\b(?:full|hard|offline|completely|nomaint)\b/i.test(argText || '');
+                return await this.cmdLifecycle(message, isFullOffline ? 'shutdown' : 'shutdown_maintenance', argText);
+            }
             case 'restart':
             case 'reboot':
                 if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can restart ZenBot.');
@@ -561,12 +563,25 @@ class CommandHandler {
             const res = lifecycle.applyWakeMode(this.config, { client: this.client, botProfileService: this.botProfileService });
             return await message.reply({ content: `🟢 ${res.message}`, components: this.buildLifecycleComponents() });
         }
+        if (action === 'shutdown_maintenance') {
+            const res = lifecycle.scheduleShutdown(this.config, {
+                client: this.client,
+                ownerAvailability: this.ownerAvailability,
+                reminderService: this.reminderService,
+                automationService: this.automationService,
+                pcBridgeServer: this.pcBridgeServer,
+                withMaintenance: true,
+                reason: reason || 'Shut down by Lance — Under Maintenance'
+            });
+            return await message.reply(`🛠️ ${res.message}`);
+        }
         if (action === 'shutdown') {
             const res = lifecycle.scheduleShutdown(this.config, {
                 client: this.client,
                 ownerAvailability: this.ownerAvailability,
                 reminderService: this.reminderService,
-                automationService: this.automationService
+                automationService: this.automationService,
+                pcBridgeServer: this.pcBridgeServer
             });
             return await message.reply(`🛑 ${res.message}`);
         }
@@ -575,7 +590,11 @@ class CommandHandler {
                 client: this.client,
                 ownerAvailability: this.ownerAvailability,
                 reminderService: this.reminderService,
-                automationService: this.automationService
+                automationService: this.automationService,
+                pcBridgeServer: this.pcBridgeServer,
+                notifyChannelId: message?.channel?.id || null,
+                notifyUserId: message?.author?.id || message?.user?.id || null,
+                restartReason: reason || 'Restart requested by Lance'
             });
             return await message.reply(`🔄 ${res.message}`);
         }
@@ -2797,7 +2816,10 @@ class CommandHandler {
 
     async cmdApproveUpgrade(message, argText) {
         if (!this.selfUpgradeService) return await message.reply('SelfUpgradeService is not initialized.');
-        const res = await this.selfUpgradeService.approve(argText?.trim() || null);
+        const res = await this.selfUpgradeService.approve(argText?.trim() || null, {
+            notifyChannelId: message.channel?.id || null,
+            notifyUserId: message.author?.id || null
+        });
         if (!res.success && (!res.failed || res.failed.length === 0)) {
             return await message.reply(`⚠️ ${res.message}`);
         }
@@ -2807,6 +2829,9 @@ class CommandHandler {
             lines.push(`✅ **Approved & Applied (${res.applied.length}):**`);
             for (const p of res.applied) {
                 lines.push(`• \`${p.filePath}\` (\`${p.id}\`) — *${p.reason}* (Syntax verified ✓)`);
+            }
+            if (res.restarting) {
+                lines.push(`\n🔄 **Restarting ZenBot automatically** to load the upgraded code — I'll confirm here once I'm back online.`);
             }
         }
         if (res.failed?.length > 0) {
@@ -2948,7 +2973,10 @@ class CommandHandler {
                 const targetId = parts[1] || 'all';
 
                 if (action === 'zen_upg_approve') {
-                    const res = await this.selfUpgradeService.approve(targetId);
+                    const res = await this.selfUpgradeService.approve(targetId, {
+                        notifyChannelId: interaction.channelId || null,
+                        notifyUserId: interaction.user?.id || null
+                    });
                     if (!res.success && (!res.failed || res.failed.length === 0)) {
                         return await interaction.editReply(`⚠️ ${res.message}`);
                     }
@@ -2956,6 +2984,9 @@ class CommandHandler {
                     if (res.applied?.length > 0) {
                         lines.push(`✅ **Approved & Applied (${res.applied.length}):**`);
                         res.applied.forEach(p => lines.push(`• \`${p.filePath}\` (\`${p.id}\`) — *${p.reason}* (Syntax verified ✓)`));
+                        if (res.restarting) {
+                            lines.push(`\n🔄 **Restarting ZenBot automatically** to load the upgraded code — I'll confirm here once I'm back online.`);
+                        }
                     }
                     if (res.failed?.length > 0) {
                         lines.push(`\n❌ **Failed & Auto-Rolled Back (${res.failed.length}):**`);

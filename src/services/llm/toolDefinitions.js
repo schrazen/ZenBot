@@ -1215,6 +1215,7 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         ownerAvailability,
                         reminderService,
                         automationService,
+                        pcBridgeServer,
                         withMaintenance: true,
                         reason: args.reason || null,
                         skipExit
@@ -1226,6 +1227,7 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         ownerAvailability,
                         reminderService,
                         automationService,
+                        pcBridgeServer,
                         skipExit
                     });
                 }
@@ -1235,6 +1237,10 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         ownerAvailability,
                         reminderService,
                         automationService,
+                        pcBridgeServer,
+                        notifyChannelId: channelId,
+                        notifyUserId: userId,
+                        restartReason: args.reason || 'Restart requested by Lance',
                         skipExit
                     });
                 }

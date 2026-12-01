@@ -266,16 +266,26 @@ class MessageHandler {
             );
         }
 
-        // 2a. Owner Deterministic DM Lifecycle Control (Standby, Wake, Shutdown)
+        // 2a. Owner Deterministic DM Lifecycle Control (Restart, Shutdown, Standby, Maintenance, Wake)
         if (isOwner && isDM && this.commandHandler?.cmdLifecycle) {
             const cleanLife = userQuery.trim();
             if (this.config?.runtime?.standbyMode && /^(?:wake(?:\s+up)?|resume|turn\s*on|online|back|start)[.!]*$/i.test(cleanLife)) {
                 return await this.commandHandler.cmdLifecycle(message, 'wake');
             }
-            if (/^(?:turn\s*off\s+completely|full\s*shutdown|kill\s+process|power\s*off\s+completely)[.!]*$/i.test(cleanLife)) {
+            if (/^(?:restart(?:\s+(?:yourself|bot|zenbot|now))?|reboot(?:\s+(?:yourself|bot|zenbot|now))?)[.!]*$/i.test(cleanLife)) {
+                return await this.commandHandler.cmdLifecycle(message, 'restart');
+            }
+            if (/^(?:(?:full|hard)\s*shut\s*down|shut\s*down\s+(?:completely|fully|for\s+good)|turn\s*off\s+completely|kill\s+process|power\s*off\s+completely)[.!]*$/i.test(cleanLife)) {
                 return await this.commandHandler.cmdLifecycle(message, 'shutdown');
             }
-            if (/^(?:stand\s*by|pause\s+bot|shut\s*down(?:\s+for\s+now)?|turn\s*off(?:\s+for\s+now)?|no\s+i\s+mean\s+turn\s+off|power\s*off)[.!]*$/i.test(cleanLife)) {
+            if (/^(?:shut\s*down(?:\s+(?:yourself|bot|zenbot|now|for\s+now|with\s+maintenance))?|close(?:\s+(?:yourself|bot|zenbot))?(?:\s+with\s+maintenance)?|turn\s*off(?:\s+(?:yourself|bot|zenbot|for\s+now))?|no\s+i\s+mean\s+turn\s+off|power\s*off)[.!]*$/i.test(cleanLife)) {
+                return await this.commandHandler.cmdLifecycle(message, 'shutdown_maintenance', 'Shut down by Lance — Under Maintenance');
+            }
+            const maintMatch = cleanLife.match(/^(?:maintenance(?:\s+mode)?|go\s+(?:on|into)\s+maintenance|enter\s+maintenance)(?:\s*[:\-]\s*(.+))?[.!]*$/i);
+            if (maintMatch) {
+                return await this.commandHandler.cmdLifecycle(message, 'maintenance', maintMatch[1]?.trim() || 'Maintenance mode requested by Lance');
+            }
+            if (/^(?:stand\s*by|pause(?:\s+(?:bot|yourself|zenbot))?|sleep\s+mode)[.!]*$/i.test(cleanLife)) {
                 return await this.commandHandler.cmdLifecycle(message, 'standby', cleanLife);
             }
         }

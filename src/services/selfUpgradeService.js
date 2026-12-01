@@ -235,8 +235,10 @@ class SelfUpgradeService {
 
     /**
      * Approves and applies a specific proposal ID or all currently pending proposals.
+     * Groups multi-edit proposals by file so all edits to a file apply atomically and
+     * pass syntax/module-load verification together before rollback or restart.
      */
-    async approve(idOrAll = null) {
+    async approve(idOrAll = null, { notifyChannelId = null, notifyUserId = null } = {}) {
         const pending = this.getPendingProposals();
         if (pending.length === 0) {
             return { success: false, message: 'There are no pending self-upgrade proposals to approve.' };
@@ -260,38 +262,56 @@ class SelfUpgradeService {
         const applied = [];
         const failed = [];
 
+        // Group proposals by filePath while preserving first-seen order
+        const groupedByFile = new Map();
         for (const prop of targets) {
-            const fullPath = this.workspaceService.resolvePath(prop.filePath);
+            if (!groupedByFile.has(prop.filePath)) {
+                groupedByFile.set(prop.filePath, []);
+            }
+            groupedByFile.get(prop.filePath).push(prop);
+        }
+
+        const restoreFromBackup = (existedBefore, backupPath, fullPath) => {
+            try {
+                if (existedBefore && backupPath && fs.existsSync(backupPath)) {
+                    fs.copyFileSync(backupPath, fullPath);
+                } else if (!existedBefore && fs.existsSync(fullPath)) {
+                    fs.unlinkSync(fullPath);
+                }
+            } catch (e) {}
+        };
+
+        for (const [filePath, groupProps] of groupedByFile.entries()) {
+            const fullPath = this.workspaceService.resolvePath(filePath);
             let backupPath = null;
             const existedBefore = fs.existsSync(fullPath);
 
             try {
-                // 1. Create backup if file exists
+                // 1. Create one pre-approval backup per file before applying the group's edits
                 if (existedBefore) {
-                    const safeName = prop.filePath.replace(/[\\/]/g, '__');
+                    const safeName = filePath.replace(/[\\/]/g, '__');
                     backupPath = path.join(this.backupDir, `${Date.now()}_${safeName}.bak`);
                     fs.copyFileSync(fullPath, backupPath);
                 }
 
-                // 2. Apply modification
-                if (prop.operation === 'edit') {
-                    await this.workspaceService.editFile(prop.filePath, prop.targetContent, prop.replacementContent);
-                } else {
-                    await this.workspaceService.writeFile(prop.filePath, prop.content);
+                // 2. Apply each staged edit/write for this file in sequence
+                for (const prop of groupProps) {
+                    if (prop.operation === 'edit') {
+                        await this.workspaceService.editFile(prop.filePath, prop.targetContent, prop.replacementContent);
+                    } else {
+                        await this.workspaceService.writeFile(prop.filePath, prop.content);
+                    }
                 }
 
-                // 3. Verify syntax with `node --check`
+                // 3. Verify syntax + module load ONCE after all edits to this file land together
                 const check = await this.verifySyntax(fullPath);
                 if (!check.valid) {
-                    // Rollback immediately!
-                    if (existedBefore && backupPath && fs.existsSync(backupPath)) {
-                        fs.copyFileSync(backupPath, fullPath);
-                    } else if (!existedBefore && fs.existsSync(fullPath)) {
-                        fs.unlinkSync(fullPath);
+                    restoreFromBackup(existedBefore, backupPath, fullPath);
+                    for (const prop of groupProps) {
+                        prop.status = 'failed';
+                        prop.error = check.error;
+                        failed.push({ id: prop.id, filePath: prop.filePath, error: `Syntax/load error (auto-rolled back): ${check.error}` });
                     }
-                    prop.status = 'failed';
-                    prop.error = check.error;
-                    failed.push({ id: prop.id, filePath: prop.filePath, error: `Syntax error (auto-rolled back): ${check.error}` });
                     continue;
                 }
 
@@ -303,18 +323,21 @@ class SelfUpgradeService {
                     }
                 } catch (e) {}
 
-                prop.status = 'approved';
-                prop.appliedAt = Date.now();
-                prop.backupPath = backupPath ? path.relative(this.workspaceService.rootDir, backupPath) : null;
-                applied.push(prop);
-                logger.success(`SelfUpgradeService: Applied and verified proposal [${prop.id}] on ${prop.filePath}`);
-            } catch (err) {
-                if (existedBefore && backupPath && fs.existsSync(backupPath)) {
-                    try { fs.copyFileSync(backupPath, fullPath); } catch (e) {}
+                const backupRel = backupPath ? path.relative(this.workspaceService.rootDir, backupPath) : null;
+                for (const prop of groupProps) {
+                    prop.status = 'approved';
+                    prop.appliedAt = Date.now();
+                    prop.backupPath = backupRel;
+                    applied.push(prop);
+                    logger.success(`SelfUpgradeService: Applied and verified proposal [${prop.id}] on ${prop.filePath}`);
                 }
-                prop.status = 'failed';
-                prop.error = err.message;
-                failed.push({ id: prop.id, filePath: prop.filePath, error: err.message });
+            } catch (err) {
+                restoreFromBackup(existedBefore, backupPath, fullPath);
+                for (const prop of groupProps) {
+                    prop.status = 'failed';
+                    prop.error = err.message;
+                    failed.push({ id: prop.id, filePath: prop.filePath, error: err.message });
+                }
             }
         }
 
@@ -322,12 +345,20 @@ class SelfUpgradeService {
 
         // If changes were applied successfully locally, schedule a clean process restart via lifecycle.js
         // (avoids taskkill /t killing the restart child mid-flight; skipped in cloud sandbox or tests)
+        let restarting = false;
         if (applied.length > 0 && !this.config?.deployment?.isCloud && !this.config?.runtime?.disableAutoRestart) {
+            restarting = true;
+            const targetChannel = notifyChannelId || applied.find(p => p.channelId)?.channelId || null;
+            const targetUser = notifyUserId || applied.find(p => p.userId)?.userId || this.config?.security?.ownerId || null;
+            const updatedFiles = [...new Set(applied.map(p => p.filePath))].join(', ');
             setTimeout(() => {
                 try {
                     lifecycle.scheduleRestart(this.config, {
                         client: this.client,
                         rootDir: this.workspaceService.rootDir,
+                        notifyChannelId: targetChannel,
+                        notifyUserId: targetUser,
+                        restartReason: `Self-upgrade applied (${updatedFiles})`,
                         delayMs: 500
                     });
                     logger.info('SelfUpgradeService: Scheduled clean process restart to activate upgraded code.');
@@ -339,6 +370,7 @@ class SelfUpgradeService {
 
         return {
             success: applied.length > 0,
+            restarting,
             applied,
             failed
         };

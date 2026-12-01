@@ -17,6 +17,7 @@ const MessageQueueService = require('./services/messageQueueService');
 const SelfUpgradeService = require('./services/selfUpgradeService');
 const { PcBridgeServer } = require('./services/pcBridgeServer');
 const { registerSlashCommands } = require('./handlers/slashCommands');
+const lifecycle = require('./utils/lifecycle');
 const logger = require('./utils/logger');
 
 class ZenBot {
@@ -176,6 +177,30 @@ class ZenBot {
             registerSlashCommands(this.config).catch(err => {
                 logger.error('Background slash command registration error:', err.message);
             });
+
+            // Send post-restart confirmation if a self-upgrade or owner restart wrote restart_notice.json
+            const restartNotice = lifecycle.consumeRestartNotice(this.config.paths.data);
+            if (restartNotice) {
+                (async () => {
+                    try {
+                        const msg = `🟢 **ZenBot restarted and is back online!**\n> ${restartNotice.reason}`;
+                        if (restartNotice.channelId) {
+                            const ch = this.client.channels.cache.get(restartNotice.channelId) || await this.client.channels.fetch(restartNotice.channelId).catch(() => null);
+                            if (ch && typeof ch.send === 'function') {
+                                await ch.send(msg);
+                                return;
+                            }
+                        }
+                        const fallbackUserId = restartNotice.userId || this.config.security?.ownerId;
+                        if (fallbackUserId) {
+                            const user = await this.client.users.fetch(fallbackUserId).catch(() => null);
+                            if (user) await user.send(msg);
+                        }
+                    } catch (e) {
+                        logger.warn(`Could not deliver post-restart confirmation: ${e.message}`);
+                    }
+                })();
+            }
         });
 
         this.client.on('messageCreate', async (message) => {
