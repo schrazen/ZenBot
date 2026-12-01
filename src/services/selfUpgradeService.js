@@ -199,8 +199,9 @@ class SelfUpgradeService {
     verifySyntax(fullPath) {
         if (!fullPath.endsWith('.js')) return Promise.resolve({ valid: true });
 
+        const { execFile } = require('child_process');
         return new Promise((resolve) => {
-            exec(`node --check "${fullPath}"`, { cwd: this.workspaceService.rootDir, timeout: 10000 }, (error, stdout, stderr) => {
+            execFile(process.execPath, ['--check', fullPath], { cwd: this.workspaceService.rootDir, timeout: 10000, windowsHide: true }, (error, stdout, stderr) => {
                 if (error) {
                     return resolve({
                         valid: false,
@@ -214,11 +215,10 @@ class SelfUpgradeService {
                     return resolve({ valid: true });
                 }
 
-                const { execFile } = require('child_process');
                 execFile(
                     process.execPath,
                     ['-e', 'require(process.argv[1]);', fullPath],
-                    { cwd: this.workspaceService.rootDir, timeout: 5000 },
+                    { cwd: this.workspaceService.rootDir, timeout: 5000, windowsHide: true },
                     (reqErr, reqStdout, reqStderr) => {
                         if (reqErr) {
                             return resolve({

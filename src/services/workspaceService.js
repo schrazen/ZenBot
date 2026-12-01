@@ -218,7 +218,7 @@ class WorkspaceService {
         // Fallback: Python pypdf
         const pyText = await new Promise((resolve) => {
             const pyCode = 'import pypdf, sys; reader = pypdf.PdfReader(sys.argv[1]); print("\\n".join([(p.extract_text() or "") for p in reader.pages]))';
-            execFile('python', ['-c', pyCode, fullPath], { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+            execFile('python', ['-c', pyCode, fullPath], { timeout: 15000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
                 if (err || !stdout) return resolve('');
                 resolve(stdout.trim());
             });

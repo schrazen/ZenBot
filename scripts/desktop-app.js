@@ -13,38 +13,17 @@ const ctl = require('./ctl');
 
 const SESSION_TOKEN = crypto.randomBytes(32).toString('hex');
 
-function findBrowserAppExe() {
-    const candidates = [
-        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        path.join(process.env['LOCALAPPDATA'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(process.env['LOCALAPPDATA'] || '', 'Google', 'Chrome', 'Application', 'chrome.exe')
-    ];
-    for (const p of candidates) {
-        if (p && fs.existsSync(p)) return p;
-    }
-    return null;
+function findBraveExe() {
+    return ctl.findBraveExe();
 }
 
 function openAppWindow(url) {
-    const browserExe = findBrowserAppExe();
-    if (browserExe) {
-        const child = spawn(browserExe, [`--app=${url}`, '--window-size=1180,820'], {
-            detached: true,
-            stdio: 'ignore'
-        });
-        child.unref();
-        return { launchedWith: path.basename(browserExe), mode: 'app' };
+    const res = ctl.openInBrave(url, { appMode: true });
+    if (!res.success) {
+        console.error(`[ZenBot Desktop App] ${res.error}`);
+        return { error: res.error, launchedWith: null, mode: 'none' };
     }
-    const fallback = spawn('cmd.exe', ['/c', 'start', '""', url], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true
-    });
-    fallback.unref();
-    return { launchedWith: 'default-browser', mode: 'tab' };
+    return { launchedWith: path.basename(res.launchedWith), path: res.launchedWith, mode: res.mode };
 }
 
 function readJsonBody(req, maxBytes = 64 * 1024) {
@@ -726,7 +705,7 @@ async function handleAction(body = {}) {
         }
         case 'open-guide': {
             try {
-                spawn('cmd.exe', ['/c', 'start', '""', ctl.CLOUD_GUIDE_FILE], {
+                spawn('explorer.exe', [ctl.CLOUD_GUIDE_FILE], {
                     detached: true,
                     stdio: 'ignore',
                     windowsHide: true
@@ -786,7 +765,7 @@ function createAppServer(token = SESSION_TOKEN) {
                 } catch (e) {}
             };
             pushEvent();
-            const timer = setInterval(pushEvent, 1500);
+            const timer = setInterval(pushEvent, 3000);
             req.on('close', () => clearInterval(timer));
             return;
         }
@@ -879,6 +858,7 @@ if (require.main === module) {
 
 module.exports = {
     SESSION_TOKEN,
+    findBraveExe,
     createAppServer,
     startDesktopApp
 };

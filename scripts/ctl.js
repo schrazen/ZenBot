@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { spawn, execSync } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const readline = require('readline');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -41,101 +41,158 @@ function ensureDataDir() {
     }
 }
 
-function readMemoryUsageMap() {
-    const memMap = new Map();
-    try {
-        const taskOut = execSync('tasklist /fi "imagename eq node.exe" /fo csv /nh', {
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore']
-        });
-        for (const line of taskOut.split(/\r?\n/)) {
-            const match = line.match(/^"node\.exe","(\d+)","[^"]*","[^"]*","([0-9,]+)\s*K"/i);
-            if (match) {
-                const pid = parseInt(match[1], 10);
-                const kb = parseInt(match[2].replace(/,/g, ''), 10);
-                if (!isNaN(pid) && !isNaN(kb)) {
-                    memMap.set(pid, Math.round((kb / 1024) * 10) / 10);
-                }
-            }
-        }
-    } catch (e) {}
-    return memMap;
+let _procCache = { ts: 0, list: [] };
+const PROC_CACHE_TTL_MS = 2500;
+
+function invalidateProcCache() {
+    _procCache = { ts: 0, list: [] };
 }
 
 /**
- * Lists running node.exe processes classified by ZenBot role.
+ * Finds Brave Browser executable ONLY (never falls back to Edge or Chrome).
  */
-function listNodeProcesses() {
-    const memMap = readMemoryUsageMap();
-    const list = [];
-    try {
-        const out = execSync(
-            'powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"name = \'node.exe\'\\" | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"',
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
-        );
-        for (const line of out.split(/\r?\n/)) {
-            const m = line.match(/^"?(\d+)"?,"?(.*?)"?$/);
-            if (!m) continue;
-            const pid = parseInt(m[1], 10);
-            if (isNaN(pid) || pid === process.pid) continue;
-            const cmdLine = m[2] || '';
-            list.push({
-                ProcessId: pid,
-                CommandLine: cmdLine,
-                MemoryMB: memMap.get(pid) || 0
-            });
-        }
-    } catch (e) {
+function findBraveExe() {
+    const envPath = (process.env.BRAVE_PATH || '').trim();
+    const candidates = [
+        envPath,
+        path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+        path.join(process.env['LOCALAPPDATA'] || '', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
+    ].filter(Boolean);
+
+    for (const p of candidates) {
         try {
-            const out = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
+            if (fs.existsSync(p)) return p;
+        } catch (e) {}
+    }
+
+    const regKeys = [
+        'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\brave.exe',
+        'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\brave.exe'
+    ];
+    for (const key of regKeys) {
+        try {
+            const out = execFileSync('reg.exe', ['query', key, '/ve'], {
                 encoding: 'utf8',
+                windowsHide: true,
+                timeout: 2000,
                 stdio: ['ignore', 'pipe', 'ignore']
             });
-            for (const line of out.split(/\r?\n/)) {
-                const parts = line.split(',');
-                if (parts.length < 3) continue;
-                const pid = parseInt(parts[parts.length - 1]?.trim(), 10);
-                const cmdLine = parts.slice(1, parts.length - 1).join(',');
-                if (!isNaN(pid) && pid !== process.pid) {
-                    list.push({
-                        ProcessId: pid,
-                        CommandLine: cmdLine,
-                        MemoryMB: memMap.get(pid) || 0
-                    });
-                }
+            const m = out.match(/REG_(?:EXPAND_)?SZ\s+(.+)$/m);
+            if (m && m[1]) {
+                const regPath = m[1].trim().replace(/^"|"$/g, '');
+                if (regPath && fs.existsSync(regPath)) return regPath;
             }
-        } catch (err2) {}
+        } catch (e) {}
     }
+
+    return null;
+}
+
+/**
+ * Opens a URL strictly in Brave Browser (--app chromeless mode). Never uses Edge or cmd/start.
+ */
+function openInBrave(url, { appMode = true } = {}) {
+    const braveExe = findBraveExe();
+    if (!braveExe) {
+        return {
+            success: false,
+            error: 'Brave Browser was not found. Install Brave or set BRAVE_PATH in environment.'
+        };
+    }
+    const args = appMode ? [`--app=${url}`, '--window-size=1180,820'] : [url];
+    const child = spawn(braveExe, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+    });
+    child.unref();
+    return { success: true, launchedWith: braveExe, mode: appMode ? 'brave-app' : 'brave-tab' };
+}
+
+/**
+ * Lists running node.exe processes in ONE hidden PowerShell query (zero CMD flash).
+ */
+function listNodeProcesses({ fresh = false } = {}) {
+    const now = Date.now();
+    if (!fresh && (now - _procCache.ts) < PROC_CACHE_TTL_MS) {
+        return _procCache.list;
+    }
+
+    const list = [];
+    try {
+        const out = execFileSync(
+            'powershell.exe',
+            [
+                '-NoProfile',
+                '-NonInteractive',
+                '-WindowStyle',
+                'Hidden',
+                '-Command',
+                "Get-CimInstance Win32_Process -Filter \"name = 'node.exe'\" | Select-Object ProcessId,WorkingSetSize,CommandLine | ConvertTo-Json -Compress"
+            ],
+            {
+                encoding: 'utf8',
+                windowsHide: true,
+                timeout: 4500,
+                stdio: ['ignore', 'pipe', 'ignore']
+            }
+        ).trim();
+
+        if (out) {
+            const parsed = JSON.parse(out);
+            const arr = Array.isArray(parsed) ? parsed : [parsed];
+            for (const item of arr) {
+                const pid = parseInt(item?.ProcessId, 10);
+                if (isNaN(pid) || pid === process.pid) continue;
+                const bytes = Number(item?.WorkingSetSize || 0);
+                const memMB = bytes > 0 ? Math.round((bytes / (1024 * 1024)) * 10) / 10 : 0;
+                list.push({
+                    ProcessId: pid,
+                    CommandLine: String(item?.CommandLine || ''),
+                    MemoryMB: memMB
+                });
+            }
+        }
+    } catch (e) {}
+
+    _procCache = { ts: now, list };
     return list;
 }
 
-function findZenProcesses() {
-    return listNodeProcesses().filter(p => {
+function classifyProcesses(procs) {
+    const mainProcs = [];
+    const maintProcs = [];
+    const appProcs = [];
+
+    for (const p of procs) {
         const lower = (p.CommandLine || '').toLowerCase();
-        return /(?:^|[\s"'\\\/])index\.js(?:$|[\s"'])/.test(lower) &&
-            !lower.includes('ctl.js') &&
-            !lower.includes('maintenance-mode.js') &&
-            !lower.includes('desktop-app.js') &&
-            !lower.includes('mcp');
-    });
+        if (lower.includes('ctl.js') || lower.includes('mcp')) continue;
+        if (lower.includes('maintenance-mode.js')) {
+            maintProcs.push(p);
+        } else if (lower.includes('desktop-app.js')) {
+            appProcs.push(p);
+        } else if (/(?:^|[\s"'\\\/])index\.js(?:$|[\s"'])/.test(lower)) {
+            mainProcs.push(p);
+        }
+    }
+    return { mainProcs, maintProcs, appProcs };
 }
 
-function findMaintenanceProcesses() {
-    return listNodeProcesses().filter(p => {
-        const lower = (p.CommandLine || '').toLowerCase();
-        return lower.includes('maintenance-mode.js') && !lower.includes('ctl.js');
-    });
+function findZenProcesses(opts = {}) {
+    return classifyProcesses(listNodeProcesses(opts)).mainProcs;
 }
 
-function findDesktopAppProcesses() {
-    return listNodeProcesses().filter(p => {
-        const lower = (p.CommandLine || '').toLowerCase();
-        return lower.includes('desktop-app.js') && !lower.includes('ctl.js');
-    });
+function findMaintenanceProcesses(opts = {}) {
+    return classifyProcesses(listNodeProcesses(opts)).maintProcs;
 }
 
-function getMaintenanceState() {
-    const maintProcs = findMaintenanceProcesses();
+function findDesktopAppProcesses(opts = {}) {
+    return classifyProcesses(listNodeProcesses(opts)).appProcs;
+}
+
+function getMaintenanceState(maintProcsOverride = null) {
+    const maintProcs = maintProcsOverride || findMaintenanceProcesses();
     let fileState = null;
     if (fs.existsSync(MAINT_STATE_FILE)) {
         try {
@@ -415,10 +472,10 @@ function readLogLines(limit = 60) {
     }
 }
 
-function getFullStatus() {
-    const mainProcs = findZenProcesses();
-    const maintState = getMaintenanceState();
-    const appProcs = findDesktopAppProcesses();
+function getFullStatus({ fresh = false } = {}) {
+    const procs = listNodeProcesses({ fresh });
+    const { mainProcs, maintProcs, appProcs } = classifyProcesses(procs);
+    const maintState = getMaintenanceState(maintProcs);
     const env = getEnvSummary();
     const security = getSecuritySummary();
     const data = getDataSummary();
@@ -432,7 +489,7 @@ function getFullStatus() {
         mode = 'MAINTENANCE';
     }
 
-    const activeProcs = mode === 'ONLINE' ? mainProcs : (mode === 'MAINTENANCE' ? findMaintenanceProcesses() : []);
+    const activeProcs = mode === 'ONLINE' ? mainProcs : (mode === 'MAINTENANCE' ? maintProcs : []);
     const memoryMB = activeProcs.reduce((acc, p) => acc + (p.MemoryMB || 0), 0);
 
     return {
@@ -532,21 +589,27 @@ function printStatus() {
 function killPidList(procs, { silent = false } = {}) {
     for (const p of procs) {
         try {
-            execSync(`taskkill /pid ${p.ProcessId} /f /t`, { stdio: 'ignore' });
+            execFileSync('taskkill.exe', ['/pid', String(p.ProcessId), '/f', '/t'], {
+                stdio: 'ignore',
+                windowsHide: true
+            });
             if (!silent) console.log(`  ${c.green}✓ Terminated PID ${p.ProcessId}${c.reset}`);
         } catch (e) {
             if (!silent) console.log(`  ${c.yellow}! PID ${p.ProcessId} already exited${c.reset}`);
         }
     }
+    invalidateProcCache();
 }
 
 /**
  * Stops any running ZenBot main and/or maintenance processes
  */
 function stopBot({ includeMaintenance = true, silent = false } = {}) {
-    const mainProcs = findZenProcesses();
-    const maintProcs = includeMaintenance ? findMaintenanceProcesses() : [];
-    const total = mainProcs.length + maintProcs.length;
+    invalidateProcCache();
+    const procs = listNodeProcesses({ fresh: true });
+    const { mainProcs, maintProcs } = classifyProcesses(procs);
+    const maintTargets = includeMaintenance ? maintProcs : [];
+    const total = mainProcs.length + maintTargets.length;
 
     if (total === 0) {
         if (!silent) console.log(`\n${c.yellow}[*] ZenBot is already offline.${c.reset}`);
@@ -559,10 +622,13 @@ function stopBot({ includeMaintenance = true, silent = false } = {}) {
 
     if (!silent) console.log(`\n${c.yellow}[*] Stopping ${total} ZenBot process(es)...${c.reset}`);
     killPidList(mainProcs, { silent });
-    killPidList(maintProcs, { silent });
+    killPidList(maintTargets, { silent });
 
     try {
-        execSync('taskkill /fi "WINDOWTITLE eq ZenBot Live Console*" /f /t', { stdio: 'ignore' });
+        execFileSync('taskkill.exe', ['/fi', 'WINDOWTITLE eq ZenBot Live Console*', '/f', '/t'], {
+            stdio: 'ignore',
+            windowsHide: true
+        });
     } catch (e) {}
 
     if (fs.existsSync(PID_FILE)) {
@@ -572,6 +638,7 @@ function stopBot({ includeMaintenance = true, silent = false } = {}) {
         try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
     }
 
+    invalidateProcCache();
     if (!silent) console.log(`${c.green}${c.bold}[✓] ZenBot has been turned OFF.${c.reset}`);
     return { success: true, stoppedCount: total };
 }
@@ -585,13 +652,14 @@ function startMaintenance(reason = 'Upgrading systems & applying improvements', 
     stopBot({ includeMaintenance: true, silent: true });
 
     ensureDataDir();
-    const child = spawn('node', ['scripts/maintenance-mode.js', '--reason', cleanReason], {
+    const child = spawn(process.execPath, [path.join(ROOT_DIR, 'scripts', 'maintenance-mode.js'), '--reason', cleanReason], {
         cwd: ROOT_DIR,
         detached: true,
         stdio: 'ignore',
         windowsHide: true
     });
     child.unref();
+    invalidateProcCache();
 
     if (!silent) {
         console.log(`\n${c.yellow}${c.bold}[🛠️] ZenBot switched to MAINTENANCE MODE!${c.reset}`);
@@ -606,14 +674,12 @@ function startMaintenance(reason = 'Upgrading systems & applying improvements', 
  * Launches ZenBot in a dedicated Live Console window.
  */
 function startLiveWindow({ silent = false } = {}) {
-    // Automatically clear Maintenance Mode when starting full ZenBot
-    const maintProcs = findMaintenanceProcesses();
+    const { mainProcs: procs, maintProcs } = classifyProcesses(listNodeProcesses({ fresh: true }));
     if (maintProcs.length > 0) {
         killPidList(maintProcs, { silent: true });
         if (fs.existsSync(MAINT_STATE_FILE)) try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
     }
 
-    const procs = findZenProcesses();
     if (procs.length > 0) {
         if (!silent) {
             console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
@@ -631,6 +697,7 @@ function startLiveWindow({ silent = false } = {}) {
         stdio: 'ignore'
     });
     child.unref();
+    invalidateProcCache();
     if (!silent) {
         console.log(`  ${c.green}✓ Live Console window launched!${c.reset}`);
     }
@@ -641,13 +708,12 @@ function startLiveWindow({ silent = false } = {}) {
  * Starts ZenBot directly in the current terminal window.
  */
 function startForeground(callback = null) {
-    const maintProcs = findMaintenanceProcesses();
+    const { mainProcs: procs, maintProcs } = classifyProcesses(listNodeProcesses({ fresh: true }));
     if (maintProcs.length > 0) {
         killPidList(maintProcs, { silent: true });
         if (fs.existsSync(MAINT_STATE_FILE)) try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
     }
 
-    const procs = findZenProcesses();
     if (procs.length > 0) {
         console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
         if (callback) callback();
@@ -657,7 +723,7 @@ function startForeground(callback = null) {
     console.log(`\n${c.green}[+] Starting ZenBot in this terminal...${c.reset}`);
     console.log(`${c.dim}Press Ctrl+C to stop ZenBot and return to the menu.${c.reset}\n`);
 
-    const child = spawn('node', ['index.js'], {
+    const child = spawn(process.execPath, [path.join(ROOT_DIR, 'index.js')], {
         cwd: ROOT_DIR,
         stdio: 'inherit'
     });
@@ -674,13 +740,12 @@ function startForeground(callback = null) {
  * Starts ZenBot as a silent background daemon (logger.js tees directly to data/zenbot.log)
  */
 function startBackground({ silent = false } = {}) {
-    const maintProcs = findMaintenanceProcesses();
+    const { mainProcs: procs, maintProcs } = classifyProcesses(listNodeProcesses({ fresh: true }));
     if (maintProcs.length > 0) {
         killPidList(maintProcs, { silent: true });
         if (fs.existsSync(MAINT_STATE_FILE)) try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
     }
 
-    const procs = findZenProcesses();
     if (procs.length > 0) {
         if (!silent) {
             console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
@@ -689,13 +754,14 @@ function startBackground({ silent = false } = {}) {
     }
 
     ensureDataDir();
-    const child = spawn('node', ['index.js'], {
+    const child = spawn(process.execPath, [path.join(ROOT_DIR, 'index.js')], {
         cwd: ROOT_DIR,
         detached: true,
         stdio: 'ignore',
         windowsHide: true
     });
     child.unref();
+    invalidateProcCache();
 
     try {
         fs.writeFileSync(PID_FILE, String(child.pid), 'utf8');
@@ -745,11 +811,16 @@ function showLogs(count = 40) {
 function registerSlash({ quiet = false } = {}) {
     if (!quiet) console.log(`\n${c.cyan}[*] Synchronizing Discord Slash Commands...${c.reset}`);
     try {
-        const out = execSync('node -e "require(\'./src/handlers/slashCommands\').registerSlashCommands(require(\'./src/config\'))"', {
-            cwd: ROOT_DIR,
-            encoding: 'utf8',
-            stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit'
-        });
+        const out = execFileSync(
+            process.execPath,
+            ['-e', "require('./src/handlers/slashCommands').registerSlashCommands(require('./src/config'))"],
+            {
+                cwd: ROOT_DIR,
+                encoding: 'utf8',
+                windowsHide: true,
+                stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit'
+            }
+        );
         if (!quiet) console.log(`\n${c.green}[✓] Slash command registration finished.${c.reset}`);
         return { success: true, output: out || 'Slash commands registered.' };
     } catch (e) {
@@ -759,31 +830,29 @@ function registerSlash({ quiet = false } = {}) {
 }
 
 /**
- * Launches the Local Desktop Control Center App
+ * Launches the Local Desktop Control Center App strictly in Brave Browser (zero CMD flash)
  */
 function launchDesktopApp({ silent = false } = {}) {
-    const existing = findDesktopAppProcesses();
+    const existing = findDesktopAppProcesses({ fresh: true });
     if (existing.length > 0) {
-        if (!silent) console.log(`\n${c.cyan}[*] ZenBot Desktop App server already running — opening window...${c.reset}`);
-        try {
-            spawn('cmd.exe', ['/c', 'start', '""', 'http://127.0.0.1:4789'], {
-                cwd: ROOT_DIR,
-                detached: true,
-                stdio: 'ignore',
-                windowsHide: true
-            }).unref();
-        } catch (e) {}
-        return { success: true, alreadyRunning: true, url: 'http://127.0.0.1:4789' };
+        if (!silent) console.log(`\n${c.cyan}[*] ZenBot Desktop App server already running — opening Brave window...${c.reset}`);
+        const braveRes = openInBrave('http://127.0.0.1:4789', { appMode: true });
+        if (!braveRes.success) {
+            if (!silent) console.log(`\n${c.red}[✗] ${braveRes.error}${c.reset}`);
+            return { success: false, error: braveRes.error };
+        }
+        return { success: true, alreadyRunning: true, url: 'http://127.0.0.1:4789', launchedWith: braveRes.launchedWith };
     }
 
-    if (!silent) console.log(`\n${c.green}[+] Launching ZenBot Local Desktop App...${c.reset}`);
-    const child = spawn('node', ['scripts/desktop-app.js'], {
+    if (!silent) console.log(`\n${c.green}[+] Launching ZenBot Local Desktop App in Brave...${c.reset}`);
+    const child = spawn(process.execPath, [path.join(ROOT_DIR, 'scripts', 'desktop-app.js')], {
         cwd: ROOT_DIR,
         detached: true,
         stdio: 'ignore',
         windowsHide: true
     });
     child.unref();
+    invalidateProcCache();
     return { success: true, pid: child.pid, url: 'http://127.0.0.1:4789' };
 }
 
@@ -804,7 +873,8 @@ function createDesktopShortcut() {
             `$s.Description = 'Open ZenBot Local Control Center App';`,
             `$s.Save()`
         ].join(' ');
-        execSync(`powershell.exe -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`, {
+        execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], {
+            windowsHide: true,
             stdio: ['ignore', 'pipe', 'pipe']
         });
         return { success: true, shortcutName: 'ZenBot Control Center.lnk' };
@@ -819,11 +889,12 @@ function toggleAutostart(install = true, mode = 'local') {
     }
     try {
         const args = install
-            ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', AUTOSTART_SCRIPT, '-Mode', mode]
-            : ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', AUTOSTART_SCRIPT, '-Uninstall'];
-        const out = execSync(`powershell.exe ${args.map(a => `"${a}"`).join(' ')}`, {
+            ? ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', AUTOSTART_SCRIPT, '-Mode', mode]
+            : ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', AUTOSTART_SCRIPT, '-Uninstall'];
+        const out = execFileSync('powershell.exe', args, {
             cwd: ROOT_DIR,
             encoding: 'utf8',
+            windowsHide: true,
             stdio: ['ignore', 'pipe', 'pipe']
         });
         return { success: true, output: out.trim() };
@@ -879,7 +950,7 @@ function manageCloudPlaceholder(rl, backCallback) {
             });
         } else if (ch === '3') {
             try {
-                spawn('cmd.exe', ['/c', 'start', '""', CLOUD_GUIDE_FILE], { detached: true, stdio: 'ignore' }).unref();
+                spawn('explorer.exe', [CLOUD_GUIDE_FILE], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
                 console.log(`\n${c.green}✓ Opened deploy/CLOUD_DEPLOY_GUIDE.md.${c.reset}`);
             } catch (e) {
                 console.log(`\n${c.yellow}Guide located at: ${CLOUD_GUIDE_FILE}${c.reset}`);
@@ -1296,6 +1367,8 @@ module.exports = {
     DATA_DIR,
     LOG_FILE,
     CLOUD_GUIDE_FILE,
+    findBraveExe,
+    openInBrave,
     findZenProcesses,
     findMaintenanceProcesses,
     findDesktopAppProcesses,

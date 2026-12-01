@@ -106,7 +106,7 @@ class OwnerAvailabilityService {
         const psCmd = "Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class ZenIdle{[StructLayout(LayoutKind.Sequential)]public struct LASTINPUTINFO{public uint cbSize;public uint dwTime;}[DllImport(\"user32.dll\")]public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);public static uint GetMs(){LASTINPUTINFO l=new LASTINPUTINFO();l.cbSize=(uint)Marshal.SizeOf(l);GetLastInputInfo(ref l);return unchecked((uint)Environment.TickCount-l.dwTime);}}' -ErrorAction SilentlyContinue;[ZenIdle]::GetMs()";
 
         return new Promise((resolve) => {
-            execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], { timeout: 2500 }, (err, stdout) => {
+            execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCmd], { timeout: 2500, windowsHide: true }, (err, stdout) => {
                 if (err || !stdout) return resolve(null);
                 const idleMs = parseInt(String(stdout).trim(), 10);
                 if (isNaN(idleMs) || idleMs < 0) return resolve(null);
