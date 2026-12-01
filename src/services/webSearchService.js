@@ -105,62 +105,92 @@ class WebSearchService {
 
     /**
      * Fetches a web page by URL, strips HTML/CSS/scripts, and returns clean text.
+     * Retries once automatically on transient timeout, network failure, or HTTP 5xx.
      */
-    async fetchPage(targetUrl, maxChars = 4000) {
+    async fetchPage(targetUrl, maxChars = 4000, { retryDelayMs = 800 } = {}) {
         if (!targetUrl || !targetUrl.startsWith('http')) {
             throw new Error(`Invalid URL: "${targetUrl}". URL must start with http:// or https://`);
         }
 
         logger.info(`WebSearch: fetching web page "${targetUrl}"`);
 
-        try {
-            const res = await fetch(targetUrl, {
-                headers: {
-                    'User-Agent': this.userAgent,
-                    'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9'
-                },
-                signal: AbortSignal.timeout(12000)
-            });
+        const maxAttempts = 2;
+        let lastErr = null;
 
-            if (!res.ok) {
-                throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                const res = await fetch(targetUrl, {
+                    headers: {
+                        'User-Agent': this.userAgent,
+                        'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9'
+                    },
+                    signal: AbortSignal.timeout(12000)
+                });
+
+                if (!res.ok) {
+                    const httpErr = new Error(`HTTP ${res.status}: ${res.statusText}`);
+                    if (res.status >= 500 && attempt < maxAttempts) {
+                        lastErr = httpErr;
+                        logger.warn(`WebSearch: HTTP ${res.status} on "${targetUrl}", retrying (${attempt}/${maxAttempts})...`);
+                        await new Promise(r => setTimeout(r, retryDelayMs));
+                        continue;
+                    }
+                    throw httpErr;
+                }
+
+                const contentType = res.headers.get('content-type') || '';
+                if (!contentType.includes('text') && !contentType.includes('json') && !contentType.includes('html')) {
+                    throw new Error(`Unsupported content type: ${contentType}. Can only read text or html pages.`);
+                }
+
+                const raw = await res.text();
+
+                // Clean HTML: Remove scripts, styles, comments
+                let clean = raw
+                    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, ' ')
+                    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, ' ')
+                    .replace(/<!--[\s\S]*?-->/g, ' ')
+                    .replace(/<nav\b[^<]*(?:(?!<\/nav>)<[^<]*)*<\/nav>/gi, ' ')
+                    .replace(/<footer\b[^<]*(?:(?!<\/footer>)<[^<]*)*<\/footer>/gi, ' ')
+                    .replace(/<header\b[^<]*(?:(?!<\/header>)<[^<]*)*<\/header>/gi, ' ')
+                    .replace(/<[^>]+>/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+
+                const truncated = clean.length > maxChars;
+                const content = truncated ? clean.slice(0, maxChars) + '\n\n[...Content truncated due to length...]' : clean;
+
+                return {
+                    url: targetUrl,
+                    charCount: content.length,
+                    truncated,
+                    content
+                };
+            } catch (err) {
+                lastErr = err;
+                const msg = String(err?.message || '').toLowerCase();
+                const isTransient = err?.name === 'TimeoutError' ||
+                    err?.name === 'AbortError' ||
+                    msg.includes('timeout') ||
+                    msg.includes('aborted') ||
+                    msg.includes('fetch failed') ||
+                    msg.includes('econnreset') ||
+                    msg.includes('etimedout');
+
+                if (attempt < maxAttempts && isTransient) {
+                    logger.warn(`WebSearch: transient failure for "${targetUrl}" (${err.message}), retrying...`);
+                    await new Promise(r => setTimeout(r, retryDelayMs));
+                    continue;
+                }
+                break;
             }
-
-            const contentType = res.headers.get('content-type') || '';
-            if (!contentType.includes('text') && !contentType.includes('json') && !contentType.includes('html')) {
-                throw new Error(`Unsupported content type: ${contentType}. Can only read text or html pages.`);
-            }
-
-            const raw = await res.text();
-
-            // Clean HTML: Remove scripts, styles, comments
-            let clean = raw
-                .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, ' ')
-                .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, ' ')
-                .replace(/<!--[\s\S]*?-->/g, ' ')
-                .replace(/<nav\b[^<]*(?:(?!<\/nav>)<[^<]*)*<\/nav>/gi, ' ')
-                .replace(/<footer\b[^<]*(?:(?!<\/footer>)<[^<]*)*<\/footer>/gi, ' ')
-                .replace(/<header\b[^<]*(?:(?!<\/header>)<[^<]*)*<\/header>/gi, ' ')
-                .replace(/<[^>]+>/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-
-            const truncated = clean.length > maxChars;
-            const content = truncated ? clean.slice(0, maxChars) + '\n\n[...Content truncated due to length...]' : clean;
-
-            return {
-                url: targetUrl,
-                charCount: content.length,
-                truncated,
-                content
-            };
-        } catch (err) {
-            logger.error(`Failed to fetch web page "${targetUrl}": ${err.message}`);
-            return {
-                url: targetUrl,
-                error: err.message
-            };
         }
+
+        logger.error(`Failed to fetch web page "${targetUrl}": ${lastErr?.message || 'Unknown error'}`);
+        return {
+            url: targetUrl,
+            error: lastErr?.message || 'Failed to fetch web page'
+        };
     }
 }
 

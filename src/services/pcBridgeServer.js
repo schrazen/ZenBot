@@ -69,7 +69,9 @@ class PcBridgeServer {
             if (req.method === 'GET' && (req.url === '/health' || req.url === '/')) {
                 const payload = {
                     status: 'ok',
-                    mode: this.config?.runtime?.standbyMode ? 'standby' : 'online',
+                    mode: this.config?.runtime?.maintenanceMode
+                        ? 'maintenance'
+                        : (this.config?.runtime?.standbyMode ? 'standby' : 'online'),
                     deployment: this.config?.deployment?.mode || 'local',
                     bridgeEnabled: this.isEnabled(),
                     bridgeConnected: this.isConnected(),

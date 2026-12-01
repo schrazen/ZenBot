@@ -20,6 +20,7 @@ class MessageHandler {
         this.automationService = automationService;
         this.pcBridgeServer = pcBridgeServer;
         this.processedMessageIds = new Set();
+        this.lastMaintenanceReply = new Map();
         this.showTokens = false;
     }
 
@@ -58,6 +59,16 @@ class MessageHandler {
         // In Standby Mode, ignore all server channels & quizzes; only stay reachable for owner DMs (so Lance can wake ZenBot)
         if (this.config?.runtime?.standbyMode) {
             return isDM && this.isOwner(message);
+        }
+
+        // In Maintenance Mode, allow mentions, DMs, and watched channels so ZenBot can reply with the maintenance status
+        if (this.config?.runtime?.maintenanceMode) {
+            if (isDM) return this.isOwner(message);
+            const isMentioned = message.mentions.has(this.client.user.id);
+            const channelIds = this.config.discord.channelIds?.length
+                ? this.config.discord.channelIds
+                : (this.config.discord.channelId ? [this.config.discord.channelId] : []);
+            return isMentioned || channelIds.includes(message.channel.id);
         }
 
         // 1. Active study review session in this channel (anyone in channel can participate)
@@ -231,6 +242,29 @@ class MessageHandler {
         const userQuery = this.cleanContent(message);
         const speakerName = message.member?.displayName || message.author.username;
         const isDM = !message.guild || (typeof message.channel.isDMBased === 'function' && message.channel.isDMBased());
+
+        // 2a-0. Maintenance Mode gate: respond with maintenance notice unless owner wakes/exits maintenance in DM
+        if (this.config?.runtime?.maintenanceMode) {
+            const cleanLife = userQuery.trim();
+            if (isOwner && isDM && this.commandHandler?.cmdLifecycle &&
+                /^(?:wake(?:\s+up)?|resume|turn\s*on|online|back|start|maintenance\s+off|end\s+maintenance|exit\s+maintenance)[.!]*$/i.test(cleanLife)) {
+                return await this.commandHandler.cmdLifecycle(message, 'wake');
+            }
+
+            const chId = message.channel?.id || 'dm';
+            const nowMs = Date.now();
+            const lastMs = this.lastMaintenanceReply.get(chId) || 0;
+            if (!isDM && nowMs - lastMs < 10000) {
+                return;
+            }
+            this.lastMaintenanceReply.set(chId, nowMs);
+            const mReason = this.config.runtime.maintenanceReason || 'Scheduled maintenance by Lance';
+            return await message.reply(
+                `🛠️ **ZenBot is currently under maintenance.**\n` +
+                `> **Status:** ${mReason}\n` +
+                `> I'll be back online shortly!`
+            );
+        }
 
         // 2a. Owner Deterministic DM Lifecycle Control (Standby, Wake, Shutdown)
         if (isOwner && isDM && this.commandHandler?.cmdLifecycle) {
@@ -557,7 +591,7 @@ class MessageHandler {
             // In DMs, always enable full agent tools for Lance.
             // In public server channels, only enable agent tools when Lance is asking for a task/action
             // (prevents casual group-chat banter or laughter from accidentally invoking workspace/posting tools).
-            const hasTaskIntentInGuild = isDM || /\b(?:file|code|src|read|write|edit|patch|fix|upgrade|search|find|check|post|send|message|channel|server|banorant|col|rodericks|remind|alarm|schedule|automate|watch|status|available|away|sleep|online|offline|run|cmd|git|web|http|url|remember|fact|preference|project|vault|download|document|desktop|pdf|attach|upload)\b/i.test(effectiveQuery);
+            const hasTaskIntentInGuild = isDM || /\b(?:file|code|src|read|write|edit|patch|fix|upgrade|search|find|check|post|send|delete|unsend|remove|react|message|channel|server|banorant|col|rodericks|remind|alarm|schedule|automate|watch|status|available|away|sleep|online|offline|maintenance|run|cmd|git|web|http|url|remember|fact|preference|project|vault|download|document|desktop|pdf|attach|upload)\b/i.test(effectiveQuery);
             const useAgentLoop = isOwner && autonomyEnabled && hasTaskIntentInGuild && (this.workspaceService || this.reminderService);
 
             // Live progress tracker message for multi-step agent operations

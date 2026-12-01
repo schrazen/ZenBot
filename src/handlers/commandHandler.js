@@ -280,6 +280,16 @@ class CommandHandler {
             case 'pause':
                 if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can toggle Standby mode.');
                 return await this.cmdLifecycle(message, 'standby', argText);
+            case 'maintenance':
+            case 'maint': {
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can toggle Maintenance mode.');
+                const sub = (args[0] || '').toLowerCase();
+                if (sub === 'off' || sub === 'stop' || sub === 'end' || sub === 'wake') {
+                    return await this.cmdLifecycle(message, 'wake', args.slice(1).join(' ').trim());
+                }
+                const reasonText = sub === 'on' || sub === 'start' ? args.slice(1).join(' ').trim() : argText;
+                return await this.cmdLifecycle(message, 'maintenance', reasonText);
+            }
             case 'wake':
             case 'resume':
                 if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can wake ZenBot.');
@@ -443,7 +453,9 @@ class CommandHandler {
                     name: 'Host & PC Companion',
                     value: (
                         `• Host Mode: **${this.config?.deployment?.isCloud ? 'CLOUD 24/7' : 'LOCAL PC'}**\n` +
-                        `• Lifecycle State: **${this.config?.runtime?.standbyMode ? 'STANDBY (Paused)' : 'ONLINE'}**\n` +
+                        `• Lifecycle State: **${this.config?.runtime?.maintenanceMode
+                            ? `🛠️ MAINTENANCE (${this.config.runtime.maintenanceReason || 'Active'})`
+                            : (this.config?.runtime?.standbyMode ? 'STANDBY (Paused)' : 'ONLINE')}**\n` +
                         `• PC Companion: ${this.config?.deployment?.isCloud
                             ? (this.pcBridgeServer?.isConnected()
                                 ? `🟢 **Connected** (${this.pcBridgeServer.getStatus().deviceName})`
@@ -508,14 +520,20 @@ class CommandHandler {
     }
 
     buildLifecycleComponents() {
-        const inStandby = Boolean(this.config?.runtime?.standbyMode);
+        const isPaused = Boolean(this.config?.runtime?.standbyMode || this.config?.runtime?.maintenanceMode);
+        const inMaint = Boolean(this.config?.runtime?.maintenanceMode);
         return [
             new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
-                    .setCustomId(inStandby ? 'zen_lifecycle:wake' : 'zen_lifecycle:standby')
-                    .setLabel(inStandby ? 'Wake ZenBot' : 'Standby Mode')
-                    .setEmoji(inStandby ? '🟢' : '⏸️')
-                    .setStyle(inStandby ? ButtonStyle.Success : ButtonStyle.Primary),
+                    .setCustomId(isPaused ? 'zen_lifecycle:wake' : 'zen_lifecycle:standby')
+                    .setLabel(isPaused ? 'Wake ZenBot' : 'Standby Mode')
+                    .setEmoji(isPaused ? '🟢' : '⏸️')
+                    .setStyle(isPaused ? ButtonStyle.Success : ButtonStyle.Primary),
+                new ButtonBuilder()
+                    .setCustomId(inMaint ? 'zen_lifecycle:wake' : 'zen_lifecycle:maintenance')
+                    .setLabel(inMaint ? 'End Maintenance' : 'Maintenance Mode')
+                    .setEmoji(inMaint ? '🟢' : '🛠️')
+                    .setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder()
                     .setCustomId('zen_lifecycle:restart')
                     .setLabel('Restart Process')
@@ -534,6 +552,10 @@ class CommandHandler {
         if (action === 'standby') {
             const res = lifecycle.applyStandbyMode(this.config, { client: this.client, reason: reason || null });
             return await message.reply({ content: `⏸️ ${res.message}`, components: this.buildLifecycleComponents() });
+        }
+        if (action === 'maintenance') {
+            const res = lifecycle.applyMaintenanceMode(this.config, { client: this.client, reason: reason || null });
+            return await message.reply({ content: res.message, components: this.buildLifecycleComponents() });
         }
         if (action === 'wake') {
             const res = lifecycle.applyWakeMode(this.config, { client: this.client, botProfileService: this.botProfileService });
@@ -1853,7 +1875,8 @@ class CommandHandler {
                 } else if (isDeferred || interaction.deferred) {
                     return await interaction.editReply(payload);
                 } else {
-                    return await interaction.reply({ ...payload, fetchReply: true });
+                    const res = await interaction.reply({ ...payload, withResponse: true });
+                    return res?.resource?.message || res;
                 }
             }
         };
@@ -3065,6 +3088,10 @@ class CommandHandler {
                 if (mode === 'standby') {
                     const res = lifecycle.applyStandbyMode(this.config, { client: this.client });
                     return await interaction.reply({ content: `⏸️ ${res.message}`, components: this.buildLifecycleComponents(), ...ephFlags });
+                }
+                if (mode === 'maintenance') {
+                    const res = lifecycle.applyMaintenanceMode(this.config, { client: this.client });
+                    return await interaction.reply({ content: res.message, components: this.buildLifecycleComponents(), ...ephFlags });
                 }
                 if (mode === 'wake') {
                     const res = lifecycle.applyWakeMode(this.config, { client: this.client, botProfileService: this.botProfileService });

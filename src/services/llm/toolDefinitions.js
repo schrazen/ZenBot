@@ -110,7 +110,7 @@ const toolSpecs = [
     },
     {
         name: 'propose_self_upgrade',
-        description: 'Propose a code fix or new capability upgrade to ZenBot\'s own codebase when you encounter a bug, limitation, or missing feature. Stages the change and asks Lance for permission ("approve" / "reject") before modifying disk.',
+        description: 'Propose a code fix or new capability upgrade to ZenBot\'s own codebase when you encounter a bug, limitation, or missing feature. When adding a new tool, include the tool spec, TOOL_CATEGORIES entry, trigger keywords, and executeTool handler cleanly together. Stages the change and asks Lance for permission ("approve" / "reject") before modifying disk.',
         parameters: {
             type: 'object',
             properties: {
@@ -161,6 +161,71 @@ const toolSpecs = [
         }
     },
     {
+        name: 'delete_discord_message',
+        description: 'Delete one or more messages from a Discord channel or current DM. Supports deleting "your last message" via messageId="last_bot" (default) or by exact Snowflake ID. STRICT RULE: Only delete messages when Lance explicitly instructs you to do so.',
+        parameters: {
+            type: 'object',
+            properties: {
+                target: {
+                    type: 'string',
+                    description: 'Target channel/server name, ID, "here", "current", or "dm". Omit to use the current DM or channel.'
+                },
+                messageId: {
+                    type: 'string',
+                    description: 'Message Snowflake ID, "last" / "last_bot" (most recent message sent by ZenBot, default), or "last_any" / "last_user".'
+                },
+                count: {
+                    type: 'integer',
+                    description: 'Number of recent bot messages to delete when using "last" / "last_bot" (default: 1, max: 10).'
+                }
+            }
+        }
+    },
+    {
+        name: 'edit_discord_message',
+        description: 'Edit one of ZenBot\'s existing messages in the current DM or a Discord server channel when Lance instructs you.',
+        parameters: {
+            type: 'object',
+            properties: {
+                newContent: {
+                    type: 'string',
+                    description: 'The updated message text.'
+                },
+                target: {
+                    type: 'string',
+                    description: 'Target channel/server name, ID, "here", or "dm". Omit to use the current DM or channel.'
+                },
+                messageId: {
+                    type: 'string',
+                    description: 'Message Snowflake ID, or "last" / "last_bot" (most recent message sent by ZenBot, default).'
+                }
+            },
+            required: ['newContent']
+        }
+    },
+    {
+        name: 'react_discord_message',
+        description: 'Add an emoji reaction to a message in the current DM or a Discord server channel when Lance instructs you.',
+        parameters: {
+            type: 'object',
+            properties: {
+                emoji: {
+                    type: 'string',
+                    description: 'Unicode emoji (e.g. "👍", "🔥", "❤️") or custom emoji string.'
+                },
+                target: {
+                    type: 'string',
+                    description: 'Target channel/server name, ID, "here", or "dm". Omit to use the current DM or channel.'
+                },
+                messageId: {
+                    type: 'string',
+                    description: 'Message Snowflake ID, "last_any" / "last_user" (most recent user message, default), or "last_bot".'
+                }
+            },
+            required: ['emoji']
+        }
+    },
+    {
         name: 'post_discord_message',
         description: 'Send/post a message to a specific channel in a connected Discord server (e.g. "BANORANTTT", "col", "rodericks", "#general", or a channel/server ID). STRICT RULE: ONLY call this tool when Lance explicitly commands you to post or send a message to another channel/server. NEVER call this tool during normal conversation or banter.',
         parameters: {
@@ -198,17 +263,17 @@ const toolSpecs = [
     },
     {
         name: 'control_bot_lifecycle',
-        description: 'Put ZenBot into Standby Mode (pauses watchers, reminders, and server replies while staying reachable in DM to wake), Wake ZenBot back up, Restart, or Shut Down the ZenBot Node process cleanly (Owner DM only).',
+        description: 'Put ZenBot into Standby Mode or Maintenance Mode (DND "Under Maintenance" notice), Wake ZenBot back up, Restart, or Shut Down the ZenBot Node process cleanly (Owner DM only).',
         parameters: {
             type: 'object',
             properties: {
                 action: {
                     type: 'string',
-                    description: 'Lifecycle action: "standby" (pause background tasks & server replies, wakeable from DM), "wake" (resume online), "shutdown" (exit Node process completely), or "restart".'
+                    description: 'Lifecycle action: "standby" (pause background tasks & server replies), "maintenance" (DND status + maintenance notice on mentions/DMs), "maintenance_off" / "wake" (resume online), "restart", "shutdown" (exit Node process), or "shutdown_maintenance" (exit main bot and launch standalone maintenance responder).'
                 },
                 reason: {
                     type: 'string',
-                    description: 'Optional reason for standby/shutdown.'
+                    description: 'Optional reason for standby/maintenance/shutdown.'
                 }
             },
             required: ['action']
@@ -535,7 +600,7 @@ const toolSpecs = [
 const TOOL_CATEGORIES = {
     files: ['read_file', 'list_directory', 'search_files', 'find_files', 'send_file_to_owner'],
     code_edit: ['read_file', 'write_file', 'edit_file', 'propose_self_upgrade', 'run_command', 'search_files', 'list_directory'],
-    discord: ['read_discord_channel', 'post_discord_message', 'set_owner_availability'],
+    discord: ['read_discord_channel', 'post_discord_message', 'delete_discord_message', 'edit_discord_message', 'react_discord_message', 'set_owner_availability'],
     lifecycle: ['control_bot_lifecycle'],
     memory: ['remember_fact', 'save_preference', 'search_memory', 'set_persona_mode', 'update_project_task'],
     web: ['web_search', 'fetch_web_page'],
@@ -604,12 +669,12 @@ function inferToolNamesForQuery(query = '', optionsOrExtras = []) {
         matchedAny = true;
     }
 
-    if (/\b(?:discord|server|channel|banorant|banoranttt|rodericks|col|chat|messages?|recap|catch\s*up|summariz|post|reply|friends?|status|avail|availability|online|offline|away|afk|sleep|mute|button|buttons|ui)\b/i.test(text)) {
+    if (/\b(?:discord|server|channel|banorant|banoranttt|rodericks|col|chat|messages?|recap|catch\s*up|summariz|post|reply|delete|unsend|remove|edit|react|reaction|emoji|friends?|status|avail|availability|online|offline|away|afk|sleep|mute|button|buttons|ui)\b/i.test(text)) {
         addCategory('discord');
         matchedAny = true;
     }
 
-    if (/\b(?:shutdown|shut\s*down|turn\s*off|standby|stand\s*by|power\s*off|restart|reboot|wake\s+up|wake\s+bot|resume\s+bot|pause\s+bot)\b/i.test(text)) {
+    if (/\b(?:shutdown|shut\s*down|turn\s*off|standby|stand\s*by|maintenance|maint|power\s*off|restart|reboot|wake\s+up|wake\s+bot|resume\s+bot|pause\s+bot)\b/i.test(text)) {
         addCategory('lifecycle');
         matchedAny = true;
     }
@@ -753,6 +818,72 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
             username: resolvedUsername,
             isDM
         });
+    };
+
+    const resolveDiscordTargetChannel = async (rawTarget) => {
+        const cleanTarget = String(rawTarget || '').trim();
+        const useCurrent = !cleanTarget || /^(?:here|current|this|dm|dms|self)$/i.test(cleanTarget);
+
+        if (useCurrent && channelId && client?.channels) {
+            let ch = client.channels.cache?.get?.(channelId) || null;
+            if (!ch && typeof client.channels.fetch === 'function') {
+                try { ch = await client.channels.fetch(channelId); } catch (e) {}
+            }
+            if (ch) return ch;
+        }
+
+        if (cleanTarget && /^\d{16,22}$/.test(cleanTarget) && client?.channels) {
+            let ch = client.channels.cache?.get?.(cleanTarget) || null;
+            if (!ch && typeof client.channels.fetch === 'function') {
+                try { ch = await client.channels.fetch(cleanTarget); } catch (e) {}
+            }
+            if (ch) return ch;
+        }
+
+        if (channelHistory && typeof channelHistory.resolveTargetChannel === 'function') {
+            let fallbackCh = null;
+            if (channelId && client?.channels?.cache?.get) {
+                fallbackCh = client.channels.cache.get(channelId) || null;
+            }
+            return channelHistory.resolveTargetChannel(cleanTarget, fallbackCh);
+        }
+
+        return null;
+    };
+
+    const resolveTargetMessages = async (targetCh, rawMessageId, { defaultMode = 'last_bot', count = 1 } = {}) => {
+        const spec = String(rawMessageId || defaultMode).trim();
+        const lower = spec.toLowerCase();
+
+        if (/^\d{16,22}$/.test(spec)) {
+            const msg = await targetCh.messages.fetch(spec);
+            return msg ? [msg] : [];
+        }
+
+        const fetched = await targetCh.messages.fetch({ limit: 30 });
+        const rawList = Array.isArray(fetched) ? fetched : Array.from(fetched.values());
+        const ordered = rawList.sort((a, b) => (b.createdTimestamp || 0) - (a.createdTimestamp || 0));
+        const botId = client?.user?.id;
+        const limitCount = Math.max(1, Math.min(10, parseInt(count, 10) || 1));
+
+        let matches = ordered;
+        if (lower === 'last' || lower === 'last_bot' || lower === 'latest' || lower === 'bot') {
+            matches = botId ? ordered.filter(m => m.author?.id === botId) : ordered.filter(m => m.author?.bot);
+        } else if (lower === 'last_user' || lower === 'user') {
+            matches = ordered.filter(m => m.author?.id !== botId && !m.author?.bot);
+        }
+
+        return matches.slice(0, limitCount);
+    };
+
+    const ensureOwnerModerationAuth = () => {
+        if (secConfig.security?.isAuthorizedOwner) {
+            const ok = secConfig.security.isAuthorizedOwner({ userId, username: resolvedUsername });
+            if (!ok) {
+                return { error: `🔒 Owner authorization required to execute "${name}".` };
+            }
+        }
+        return null;
     };
 
     try {
@@ -900,6 +1031,8 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
             }
 
             case 'post_discord_message': {
+                const authErr = ensureOwnerModerationAuth();
+                if (authErr) return authErr;
                 if (!channelHistory) return { error: 'ChannelHistoryService is not available.' };
                 if (!args.message || !args.message.trim()) {
                     return { error: 'Message content cannot be empty.' };
@@ -918,6 +1051,115 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                     server: targetCh.guild?.name || 'Direct Messages',
                     channel: `#${targetCh.name || 'channel'}`,
                     content: args.message.trim()
+                };
+            }
+
+            case 'delete_discord_message': {
+                const authErr = ensureOwnerModerationAuth();
+                if (authErr) return authErr;
+
+                const targetCh = await resolveDiscordTargetChannel(args.target);
+                if (!targetCh) {
+                    return { error: `Could not find a Discord DM or channel matching "${args.target || channelId || 'current'}".` };
+                }
+                if (typeof targetCh.isTextBased === 'function' && !targetCh.isTextBased()) {
+                    return { error: `Channel "${targetCh.name || targetCh.id}" is not text-based.` };
+                }
+
+                const requestedCount = Math.max(1, Math.min(10, parseInt(args.count, 10) || 1));
+                const targets = await resolveTargetMessages(targetCh, args.messageId, {
+                    defaultMode: 'last_bot',
+                    count: requestedCount
+                });
+                if (!targets || targets.length === 0) {
+                    return { error: `No matching message (${args.messageId || 'last_bot'}) found in ${targetCh.guild ? '#' + targetCh.name : 'Direct Messages'}.` };
+                }
+
+                const isChannelDM = !targetCh.guild || (typeof targetCh.isDMBased === 'function' && targetCh.isDMBased());
+                const botId = client?.user?.id;
+                const deletedIds = [];
+                const failures = [];
+
+                for (const msg of targets) {
+                    if (isChannelDM && botId && msg.author?.id && msg.author.id !== botId) {
+                        failures.push(`${msg.id}: Discord only allows ZenBot to delete its own messages inside DMs.`);
+                        continue;
+                    }
+                    try {
+                        await msg.delete();
+                        deletedIds.push(msg.id);
+                    } catch (err) {
+                        failures.push(`${msg.id}: ${err.message}`);
+                    }
+                }
+
+                if (deletedIds.length === 0) {
+                    return { error: `Failed to delete message(s): ${failures.join('; ')}` };
+                }
+
+                return {
+                    success: true,
+                    deletedCount: deletedIds.length,
+                    deletedIds,
+                    messageId: deletedIds[0],
+                    channel: targetCh.guild ? `#${targetCh.name}` : 'Direct Messages',
+                    warnings: failures.length > 0 ? failures : undefined
+                };
+            }
+
+            case 'edit_discord_message': {
+                const authErr = ensureOwnerModerationAuth();
+                if (authErr) return authErr;
+
+                if (!args.newContent || !String(args.newContent).trim()) {
+                    return { error: 'newContent is required to edit a message.' };
+                }
+
+                const targetCh = await resolveDiscordTargetChannel(args.target);
+                if (!targetCh) {
+                    return { error: `Could not find a Discord DM or channel matching "${args.target || channelId || 'current'}".` };
+                }
+
+                const targets = await resolveTargetMessages(targetCh, args.messageId, { defaultMode: 'last_bot', count: 1 });
+                if (!targets || targets.length === 0) {
+                    return { error: `No matching ZenBot message found to edit.` };
+                }
+
+                const msg = targets[0];
+                await msg.edit(String(args.newContent).trim());
+                return {
+                    success: true,
+                    messageId: msg.id,
+                    channel: targetCh.guild ? `#${targetCh.name}` : 'Direct Messages',
+                    newContent: String(args.newContent).trim()
+                };
+            }
+
+            case 'react_discord_message': {
+                const authErr = ensureOwnerModerationAuth();
+                if (authErr) return authErr;
+
+                if (!args.emoji || !String(args.emoji).trim()) {
+                    return { error: 'emoji is required to react to a message.' };
+                }
+
+                const targetCh = await resolveDiscordTargetChannel(args.target);
+                if (!targetCh) {
+                    return { error: `Could not find a Discord DM or channel matching "${args.target || channelId || 'current'}".` };
+                }
+
+                const targets = await resolveTargetMessages(targetCh, args.messageId, { defaultMode: 'last_any', count: 1 });
+                if (!targets || targets.length === 0) {
+                    return { error: `No matching message found to react to.` };
+                }
+
+                const msg = targets[0];
+                await msg.react(String(args.emoji).trim());
+                return {
+                    success: true,
+                    messageId: msg.id,
+                    emoji: String(args.emoji).trim(),
+                    channel: targetCh.guild ? `#${targetCh.name}` : 'Direct Messages'
                 };
             }
 
@@ -954,12 +1196,29 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
             }
 
             case 'control_bot_lifecycle': {
+                const authErr = ensureOwnerModerationAuth();
+                if (authErr) return authErr;
+
                 const action = String(args.action || '').toLowerCase().trim();
                 if (action === 'standby' || action === 'pause' || action === 'sleep') {
                     return lifecycle.applyStandbyMode(secConfig, { client, reason: args.reason || null });
                 }
-                if (action === 'wake' || action === 'resume' || action === 'online') {
+                if (action === 'maintenance' || action === 'maint') {
+                    return lifecycle.applyMaintenanceMode(secConfig, { client, reason: args.reason || null });
+                }
+                if (action === 'wake' || action === 'resume' || action === 'online' || action === 'maintenance_off') {
                     return lifecycle.applyWakeMode(secConfig, { client, botProfileService });
+                }
+                if (action === 'shutdown_maintenance') {
+                    return lifecycle.scheduleShutdown(secConfig, {
+                        client,
+                        ownerAvailability,
+                        reminderService,
+                        automationService,
+                        withMaintenance: true,
+                        reason: args.reason || null,
+                        skipExit
+                    });
                 }
                 if (action === 'shutdown' || action === 'off' || action === 'stop' || action === 'poweroff') {
                     return lifecycle.scheduleShutdown(secConfig, {
@@ -979,7 +1238,7 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         skipExit
                     });
                 }
-                return { error: `Unknown lifecycle action "${args.action}". Use "standby", "wake", "shutdown", or "restart".` };
+                return { error: `Unknown lifecycle action "${args.action}". Use "standby", "maintenance", "maintenance_off", "wake", "shutdown", "shutdown_maintenance", or "restart".` };
             }
 
             case 'list_directory': {

@@ -44,12 +44,30 @@ class OwnerAvailabilityService {
 
     /**
      * Loads persisted owner activity state.
+     * Auto-expires legacy indefinite manual_state === 'AVAILABLE' overrides (manual_until === null) older than 2 hours.
      */
     loadState() {
         try {
             if (fs.existsSync(this.storagePath)) {
                 const raw = fs.readFileSync(this.storagePath, 'utf8');
-                return JSON.parse(raw);
+                const parsed = JSON.parse(raw);
+
+                const twoHoursMs = 2 * 60 * 60 * 1000;
+                const expiredManualUntil = parsed.manual_until && Date.now() >= parsed.manual_until;
+                const legacyStaleAvailable = parsed.manual_state === 'AVAILABLE' &&
+                    !parsed.manual_until &&
+                    (!parsed.manual_set_at || (Date.now() - parsed.manual_set_at > twoHoursMs));
+
+                if (expiredManualUntil || legacyStaleAvailable) {
+                    parsed.manual_state = null;
+                    parsed.manual_until = null;
+                    parsed.manual_reason = null;
+                    try {
+                        writeJsonAtomicSync(this.storagePath, parsed);
+                    } catch (e) {}
+                }
+
+                return parsed;
             }
         } catch (e) {
             logger.warn(`Could not load owner_activity.json: ${e.message}`);
@@ -111,7 +129,7 @@ class OwnerAvailabilityService {
         this.stopHardwareMonitor();
 
         const poll = async () => {
-            if (this._hwQueryInFlight || this.config?.runtime?.standbyMode) return;
+            if (this._hwQueryInFlight || this.config?.runtime?.standbyMode || this.config?.runtime?.maintenanceMode) return;
             this._hwQueryInFlight = true;
             try {
                 await this.queryHardwareIdleMs();
@@ -862,8 +880,8 @@ class OwnerAvailabilityService {
      * Returns: { isContact: boolean, responded: boolean, state: string, diffMinutes: number }
      */
     async checkAndRespond(message) {
-        // -1. Stay completely silent in Standby Mode
-        if (this.config?.runtime?.standbyMode) {
+        // -1. Stay completely silent in Standby or Maintenance Mode
+        if (this.config?.runtime?.standbyMode || this.config?.runtime?.maintenanceMode) {
             return { isContact: false, responded: false, standby: true };
         }
 

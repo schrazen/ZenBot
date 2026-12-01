@@ -295,7 +295,7 @@ class AutomationService {
      * Main background tick evaluating due automations.
      */
     async tick() {
-        if (this.isChecking || this.config?.runtime?.standbyMode) return;
+        if (this.isChecking || this.config?.runtime?.standbyMode || this.config?.runtime?.maintenanceMode) return;
         this.isChecking = true;
 
         const now = Date.now();

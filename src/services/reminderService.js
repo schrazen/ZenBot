@@ -356,7 +356,7 @@ class ReminderService {
      * Checks due reminders and delivers Discord notifications.
      */
     async tick() {
-        if (!this.client || this.config?.runtime?.standbyMode) return;
+        if (!this.client || this.config?.runtime?.standbyMode || this.config?.runtime?.maintenanceMode) return;
         const now = Date.now();
 
         const dueReminders = this.reminders.filter(r => !r.completed && r.dueAt <= now);

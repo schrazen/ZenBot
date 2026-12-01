@@ -243,11 +243,14 @@ const config = {
         };
     })(),
 
-    // Mutable Runtime Lifecycle State (standby, shutdown, etc.)
+    // Mutable Runtime Lifecycle State (standby, maintenance, shutdown, etc.)
     runtime: {
         standbyMode: false,
         standbyReason: null,
         standbySince: null,
+        maintenanceMode: false,
+        maintenanceReason: null,
+        maintenanceSince: null,
         shuttingDown: false
     },
 

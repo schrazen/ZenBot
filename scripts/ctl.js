@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { spawn, exec, execSync } = require('child_process');
+const { spawn, execSync } = require('child_process');
 const readline = require('readline');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -9,8 +9,17 @@ const PID_FILE = path.join(DATA_DIR, 'zenbot.pid');
 const LOG_FILE = path.join(DATA_DIR, 'zenbot.log');
 const DECKS_FILE = path.join(DATA_DIR, 'study_decks.json');
 const MEMORIES_FILE = path.join(DATA_DIR, 'memories.json');
+const FACTS_FILE = path.join(DATA_DIR, 'facts.json');
 const BOT_PROFILE_FILE = path.join(DATA_DIR, 'bot_profile.json');
+const AUTOMATIONS_FILE = path.join(DATA_DIR, 'automations.json');
+const PREFERENCES_FILE = path.join(DATA_DIR, 'preferences.json');
+const MAINT_STATE_FILE = path.join(DATA_DIR, 'maintenance_state.json');
+const CLOUD_PLACEHOLDER_FILE = path.join(DATA_DIR, 'cloud_placeholder.json');
+const SQLITE_DB_FILE = path.join(DATA_DIR, 'zenbot_memory.sqlite');
 const ENV_FILE = path.join(ROOT_DIR, 'zen.env');
+const SECURITY_ENV_FILE = path.join(ROOT_DIR, 'security.env');
+const CLOUD_GUIDE_FILE = path.join(ROOT_DIR, 'deploy', 'CLOUD_DEPLOY_GUIDE.md');
+const AUTOSTART_SCRIPT = path.join(ROOT_DIR, 'deploy', 'install-windows-autostart.ps1');
 
 // ANSI Color helper
 const c = {
@@ -26,94 +35,222 @@ const c = {
     gray: '\x1b[90m'
 };
 
-/**
- * Searches for active node processes running index.js (excluding ctl.js).
- */
-function findZenProcesses() {
-    const results = [];
+function ensureDataDir() {
+    if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+}
+
+function readMemoryUsageMap() {
+    const memMap = new Map();
     try {
-        try {
-            const out = execSync('powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"name = \'node.exe\'\\" | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"', {
-                encoding: 'utf8',
-                stdio: ['ignore', 'pipe', 'ignore']
-            });
-            const lines = out.split(/\r?\n/).filter(line => {
-                const lower = line.toLowerCase();
-                return lower.includes('index.js') && !lower.includes('ctl.js') && !lower.includes('mcp');
-            });
-            for (const line of lines) {
-                const m = line.match(/^"?(\d+)"?/);
-                if (m) {
-                    const pid = parseInt(m[1], 10);
-                    if (!isNaN(pid) && pid !== process.pid) {
-                        let memMB = 0;
-                        try {
-                            const taskOut = execSync(`tasklist /fi "PID eq ${pid}" /fo csv /nh`, {
-                                encoding: 'utf8',
-                                stdio: ['ignore', 'pipe', 'ignore']
-                            }).trim();
-                            const memM = taskOut.match(/,"([0-9,]+)\s*K"/i);
-                            if (memM) {
-                                const kb = parseInt(memM[1].replace(/,/g, ''), 10);
-                                memMB = Math.round((kb / 1024) * 10) / 10;
-                            }
-                        } catch (e) {}
-                        results.push({ ProcessId: pid, MemoryMB: memMB });
-                    }
+        const taskOut = execSync('tasklist /fi "imagename eq node.exe" /fo csv /nh', {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+        for (const line of taskOut.split(/\r?\n/)) {
+            const match = line.match(/^"node\.exe","(\d+)","[^"]*","[^"]*","([0-9,]+)\s*K"/i);
+            if (match) {
+                const pid = parseInt(match[1], 10);
+                const kb = parseInt(match[2].replace(/,/g, ''), 10);
+                if (!isNaN(pid) && !isNaN(kb)) {
+                    memMap.set(pid, Math.round((kb / 1024) * 10) / 10);
                 }
             }
-        } catch (e) {}
-
-        if (results.length === 0) {
-            try {
-                const out = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
-                    encoding: 'utf8',
-                    stdio: ['ignore', 'pipe', 'ignore']
-                });
-                const wmicLines = out.split(/\r?\n/).filter(line => {
-                    const lower = line.toLowerCase();
-                    return lower.includes('index.js') && !lower.includes('ctl.js') && !lower.includes('mcp');
-                });
-                for (const line of wmicLines) {
-                    const parts = line.split(',');
-                    const pidStr = parts[parts.length - 1]?.trim();
-                    const pid = parseInt(pidStr, 10);
-                    if (!isNaN(pid) && pid !== process.pid) {
-                        results.push({ ProcessId: pid, MemoryMB: 0 });
-                    }
-                }
-            } catch (e) {}
         }
     } catch (e) {}
-    return results;
+    return memMap;
 }
 
 /**
- * Reads active AI model and provider from zen.env
+ * Lists running node.exe processes classified by ZenBot role.
+ */
+function listNodeProcesses() {
+    const memMap = readMemoryUsageMap();
+    const list = [];
+    try {
+        const out = execSync(
+            'powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"name = \'node.exe\'\\" | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"',
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+        );
+        for (const line of out.split(/\r?\n/)) {
+            const m = line.match(/^"?(\d+)"?,"?(.*?)"?$/);
+            if (!m) continue;
+            const pid = parseInt(m[1], 10);
+            if (isNaN(pid) || pid === process.pid) continue;
+            const cmdLine = m[2] || '';
+            list.push({
+                ProcessId: pid,
+                CommandLine: cmdLine,
+                MemoryMB: memMap.get(pid) || 0
+            });
+        }
+    } catch (e) {
+        try {
+            const out = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'ignore']
+            });
+            for (const line of out.split(/\r?\n/)) {
+                const parts = line.split(',');
+                if (parts.length < 3) continue;
+                const pid = parseInt(parts[parts.length - 1]?.trim(), 10);
+                const cmdLine = parts.slice(1, parts.length - 1).join(',');
+                if (!isNaN(pid) && pid !== process.pid) {
+                    list.push({
+                        ProcessId: pid,
+                        CommandLine: cmdLine,
+                        MemoryMB: memMap.get(pid) || 0
+                    });
+                }
+            }
+        } catch (err2) {}
+    }
+    return list;
+}
+
+function findZenProcesses() {
+    return listNodeProcesses().filter(p => {
+        const lower = (p.CommandLine || '').toLowerCase();
+        return /(?:^|[\s"'\\\/])index\.js(?:$|[\s"'])/.test(lower) &&
+            !lower.includes('ctl.js') &&
+            !lower.includes('maintenance-mode.js') &&
+            !lower.includes('desktop-app.js') &&
+            !lower.includes('mcp');
+    });
+}
+
+function findMaintenanceProcesses() {
+    return listNodeProcesses().filter(p => {
+        const lower = (p.CommandLine || '').toLowerCase();
+        return lower.includes('maintenance-mode.js') && !lower.includes('ctl.js');
+    });
+}
+
+function findDesktopAppProcesses() {
+    return listNodeProcesses().filter(p => {
+        const lower = (p.CommandLine || '').toLowerCase();
+        return lower.includes('desktop-app.js') && !lower.includes('ctl.js');
+    });
+}
+
+function getMaintenanceState() {
+    const maintProcs = findMaintenanceProcesses();
+    let fileState = null;
+    if (fs.existsSync(MAINT_STATE_FILE)) {
+        try {
+            fileState = JSON.parse(fs.readFileSync(MAINT_STATE_FILE, 'utf8'));
+        } catch (e) {}
+    }
+    const active = maintProcs.length > 0;
+    return {
+        active,
+        pids: maintProcs.map(p => p.ProcessId),
+        reason: active ? (fileState?.reason || 'Upgrading systems & applying improvements') : null,
+        startedAt: active ? (fileState?.startedAt || null) : null
+    };
+}
+
+/**
+ * Reads active AI model, deployment mode, and provider from zen.env without exposing secrets.
  */
 function getEnvSummary() {
     let provider = 'groq';
     let model = 'openai/gpt-oss-120b';
+    let geminiModel = 'gemini-3.5-flash-lite';
+    let deploymentMode = 'local';
+    let humorIntensity = 0;
+
     if (fs.existsSync(ENV_FILE)) {
         try {
             const raw = fs.readFileSync(ENV_FILE, 'utf8');
             const pMatch = raw.match(/^(?:DEFAULT_PROVIDER|LLM_PROVIDER)\s*=\s*(.+)$/m);
             const mMatch = raw.match(/^GROQ_MODEL\s*=\s*(.+)$/m);
-            if (pMatch) provider = pMatch[1].trim();
+            const gMatch = raw.match(/^GEMINI_MODEL\s*=\s*(.+)$/m);
+            const dMatch = raw.match(/^DEPLOYMENT_MODE\s*=\s*(.+)$/m);
+            const hMatch = raw.match(/^HUMOR_INTENSITY\s*=\s*(.+)$/m);
+            if (pMatch) provider = pMatch[1].trim().toLowerCase();
             if (mMatch) model = mMatch[1].trim();
+            if (gMatch) geminiModel = gMatch[1].trim();
+            if (dMatch) deploymentMode = dMatch[1].trim().toLowerCase();
+            if (hMatch) {
+                const parsed = parseInt(hMatch[1].trim(), 10);
+                if (!isNaN(parsed)) humorIntensity = parsed;
+            }
         } catch (e) {}
     }
-    return { provider, model };
+    return { provider, model, geminiModel, deploymentMode, humorIntensity };
 }
 
 /**
- * Reads flashcards, persistent facts, and memory counts
+ * Safely updates DEFAULT_PROVIDER in zen.env ('groq' or 'gemini').
+ */
+function setDefaultProvider(nextProvider) {
+    const clean = String(nextProvider || '').toLowerCase().trim();
+    if (!['groq', 'gemini', 'hermes'].includes(clean)) {
+        return { success: false, error: 'Provider must be "groq", "gemini", or "hermes".' };
+    }
+    try {
+        if (!fs.existsSync(ENV_FILE)) {
+            return { success: false, error: 'zen.env not found.' };
+        }
+        let raw = fs.readFileSync(ENV_FILE, 'utf8');
+        if (/^DEFAULT_PROVIDER\s*=.*$/m.test(raw)) {
+            raw = raw.replace(/^DEFAULT_PROVIDER\s*=.*$/m, `DEFAULT_PROVIDER=${clean}`);
+        } else {
+            raw = raw.trimEnd() + `\nDEFAULT_PROVIDER=${clean}\n`;
+        }
+        fs.writeFileSync(ENV_FILE, raw, 'utf8');
+        return { success: true, provider: clean };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+}
+
+/**
+ * Reads owner vault lock status from security.env / zen.env (no secrets).
+ */
+function getSecuritySummary() {
+    let ownerId = '';
+    let ownerUsername = '';
+    let requireDmOnly = true;
+
+    const readEnvFile = (filePath) => {
+        if (!fs.existsSync(filePath)) return;
+        try {
+            const raw = fs.readFileSync(filePath, 'utf8');
+            const idM = raw.match(/^VAULT_OWNER_DISCORD_ID\s*=\s*(.+)$/m) || raw.match(/^DISCORD_ALLOWED_USERS\s*=\s*(.+)$/m);
+            const userM = raw.match(/^VAULT_OWNER_DISCORD_USERNAME\s*=\s*(.+)$/m);
+            const dmM = raw.match(/^VAULT_REQUIRE_DM_ONLY\s*=\s*(.+)$/m);
+            if (idM) ownerId = idM[1].split(',')[0].trim();
+            if (userM) ownerUsername = userM[1].trim().replace(/^@/, '');
+            if (dmM) requireDmOnly = dmM[1].trim().toLowerCase() !== 'false';
+        } catch (e) {}
+    };
+
+    readEnvFile(ENV_FILE);
+    readEnvFile(SECURITY_ENV_FILE);
+
+    return {
+        ownerId: ownerId || 'Not configured',
+        ownerUsername: ownerUsername || 'Not configured',
+        requireDmOnly,
+        locked: Boolean(ownerId)
+    };
+}
+
+/**
+ * Reads flashcards, persistent facts, memory, automations, preferences, and SQLite size
  */
 function getDataSummary() {
     let deckCount = 0;
     let cardCount = 0;
     let factCount = 0;
     let memoryCount = 0;
+    let automationsCount = 0;
+    let activeAutomationsCount = 0;
+    let preferencesCount = 0;
+    let sqliteSizeKB = 0;
 
     if (fs.existsSync(DECKS_FILE)) {
         try {
@@ -124,10 +261,9 @@ function getDataSummary() {
         } catch (e) {}
     }
 
-    const factsFile = path.join(DATA_DIR, 'facts.json');
-    if (fs.existsSync(factsFile)) {
+    if (fs.existsSync(FACTS_FILE)) {
         try {
-            const facts = JSON.parse(fs.readFileSync(factsFile, 'utf8'));
+            const facts = JSON.parse(fs.readFileSync(FACTS_FILE, 'utf8'));
             factCount = Array.isArray(facts) ? facts.length : 0;
         } catch (e) {}
     }
@@ -143,7 +279,96 @@ function getDataSummary() {
         } catch (e) {}
     }
 
-    return { deckCount, cardCount, factCount, memoryCount };
+    if (fs.existsSync(AUTOMATIONS_FILE)) {
+        try {
+            const autos = JSON.parse(fs.readFileSync(AUTOMATIONS_FILE, 'utf8'));
+            if (Array.isArray(autos)) {
+                automationsCount = autos.length;
+                activeAutomationsCount = autos.filter(a => a.active !== false).length;
+            }
+        } catch (e) {}
+    }
+
+    if (fs.existsSync(PREFERENCES_FILE)) {
+        try {
+            const prefs = JSON.parse(fs.readFileSync(PREFERENCES_FILE, 'utf8'));
+            if (Array.isArray(prefs)) preferencesCount = prefs.length;
+        } catch (e) {}
+    }
+
+    if (fs.existsSync(SQLITE_DB_FILE)) {
+        try {
+            sqliteSizeKB = Math.round(fs.statSync(SQLITE_DB_FILE).size / 1024);
+        } catch (e) {}
+    }
+
+    return {
+        deckCount,
+        cardCount,
+        factCount,
+        memoryCount,
+        automationsCount,
+        activeAutomationsCount,
+        preferencesCount,
+        sqliteSizeKB
+    };
+}
+
+function getAutomationsList() {
+    if (!fs.existsSync(AUTOMATIONS_FILE)) return [];
+    try {
+        const list = JSON.parse(fs.readFileSync(AUTOMATIONS_FILE, 'utf8'));
+        return Array.isArray(list) ? list : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function getPreferencesList() {
+    if (!fs.existsSync(PREFERENCES_FILE)) return [];
+    try {
+        const list = JSON.parse(fs.readFileSync(PREFERENCES_FILE, 'utf8'));
+        return Array.isArray(list) ? list : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+/**
+ * Cloud 24/7 Placeholder configuration (kept separate from live secrets until setup)
+ */
+function getCloudPlaceholderConfig() {
+    const defaults = {
+        placeholder: true,
+        configured: false,
+        provider: 'Oracle Cloud Always Free VM (Placeholder)',
+        region: 'ap-singapore-1 (Placeholder)',
+        vmHost: '',
+        bridgeUrl: '',
+        autoFailover: false,
+        notes: 'Placeholder mode — follow deploy/CLOUD_DEPLOY_GUIDE.md when ready to provision a 24/7 VM.',
+        updatedAt: null
+    };
+    if (fs.existsSync(CLOUD_PLACEHOLDER_FILE)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(CLOUD_PLACEHOLDER_FILE, 'utf8'));
+            return { ...defaults, ...parsed, placeholder: true };
+        } catch (e) {}
+    }
+    return defaults;
+}
+
+function saveCloudPlaceholderConfig(updates = {}) {
+    ensureDataDir();
+    const current = getCloudPlaceholderConfig();
+    const merged = {
+        ...current,
+        ...updates,
+        placeholder: true,
+        updatedAt: Date.now()
+    };
+    fs.writeFileSync(CLOUD_PLACEHOLDER_FILE, JSON.stringify(merged, null, 2), 'utf8');
+    return merged;
 }
 
 /**
@@ -156,8 +381,8 @@ function getBotProfile() {
         } catch (e) {}
     }
     return {
-        activity: 'Bisaya si Ed | /help',
-        activityType: 'Watching',
+        activity: 'trying my best | !help',
+        activityType: 'Playing',
         presence: 'online',
         bio: ''
     };
@@ -170,15 +395,61 @@ function saveBotProfile(updates = {}) {
     try {
         const current = getBotProfile();
         const merged = { ...current, ...updates, updatedAt: Date.now() };
-        if (!fs.existsSync(DATA_DIR)) {
-            fs.mkdirSync(DATA_DIR, { recursive: true });
-        }
+        ensureDataDir();
         fs.writeFileSync(BOT_PROFILE_FILE, JSON.stringify(merged, null, 2), 'utf8');
         return merged;
     } catch (e) {
         console.log(`${c.red}Failed to save bot_profile.json: ${e.message}${c.reset}`);
         return null;
     }
+}
+
+function readLogLines(limit = 60) {
+    if (!fs.existsSync(LOG_FILE)) return [];
+    try {
+        const raw = fs.readFileSync(LOG_FILE, 'utf8');
+        const lines = raw.trimEnd().split(/\r?\n/).filter(Boolean);
+        return lines.slice(-limit);
+    } catch (e) {
+        return [];
+    }
+}
+
+function getFullStatus() {
+    const mainProcs = findZenProcesses();
+    const maintState = getMaintenanceState();
+    const appProcs = findDesktopAppProcesses();
+    const env = getEnvSummary();
+    const security = getSecuritySummary();
+    const data = getDataSummary();
+    const profile = getBotProfile();
+    const cloud = getCloudPlaceholderConfig();
+
+    let mode = 'OFFLINE';
+    if (mainProcs.length > 0) {
+        mode = 'ONLINE';
+    } else if (maintState.active) {
+        mode = 'MAINTENANCE';
+    }
+
+    const activeProcs = mode === 'ONLINE' ? mainProcs : (mode === 'MAINTENANCE' ? findMaintenanceProcesses() : []);
+    const memoryMB = activeProcs.reduce((acc, p) => acc + (p.MemoryMB || 0), 0);
+
+    return {
+        mode,
+        pids: activeProcs.map(p => p.ProcessId),
+        memoryMB: Math.round(memoryMB * 10) / 10,
+        mainProcs,
+        maintState,
+        appRunning: appProcs.length > 0,
+        env,
+        security,
+        data,
+        profile,
+        cloud,
+        directory: ROOT_DIR,
+        logFile: LOG_FILE
+    };
 }
 
 /**
@@ -202,7 +473,7 @@ async function updateBioRemote(newBio) {
     const token = getDiscordToken();
     if (!token) {
         console.log(`\n${c.yellow}[!] DISCORD_TOKEN not found in zen.env. Saved to bot_profile.json only.${c.reset}`);
-        return;
+        return { success: false, error: 'DISCORD_TOKEN missing' };
     }
 
     try {
@@ -212,69 +483,173 @@ async function updateBioRemote(newBio) {
             body: { description: newBio }
         });
         console.log(`\n${c.green}✓ Bot "About Me" bio updated directly on Discord API!${c.reset}`);
+        return { success: true };
     } catch (e) {
         console.log(`\n${c.red}✗ Failed to update Discord bio via REST: ${e.message}${c.reset}`);
+        return { success: false, error: e.message };
     }
 }
 
 /**
- * Formats status output
+ * Formats upgraded status dashboard output
  */
-function printStatus(verbose = false) {
-    const procs = findZenProcesses();
-    const env = getEnvSummary();
-    const data = getDataSummary();
-    const prof = getBotProfile();
+function printStatus() {
+    const status = getFullStatus();
 
-    const isRunning = procs.length > 0;
-    const statusTag = isRunning
-        ? `${c.green}${c.bold}● ONLINE${c.reset} (PID: ${procs.map(p => p.ProcessId).join(', ')} | Mem: ${procs.reduce((acc, p) => acc + (p.MemoryMB || 0), 0).toFixed(1)} MB)`
-        : `${c.red}${c.bold}○ OFFLINE${c.reset}`;
+    let statusTag = `${c.red}${c.bold}○ OFFLINE${c.reset}`;
+    if (status.mode === 'ONLINE') {
+        statusTag = `${c.green}${c.bold}● ONLINE${c.reset} (PID: ${status.pids.join(', ')} | Mem: ${status.memoryMB.toFixed(1)} MB)`;
+    } else if (status.mode === 'MAINTENANCE') {
+        statusTag = `${c.yellow}${c.bold}🛠️ MAINTENANCE${c.reset} (PID: ${status.pids.join(', ')} | Reason: "${status.maintState.reason}")`;
+    }
 
-    console.log(`\n${c.cyan}${c.bold}======================================================================${c.reset}`);
-    console.log(`                   ${c.yellow}         ZENBOT  ${c.reset}`);
-    console.log(`${c.cyan}${c.bold}======================================================================${c.reset}`);
-    console.log(`  Status:     ${statusTag}`);
-    console.log(`  Presence:   ${c.yellow}${prof.activityType || 'Watching'}${c.reset} "${prof.activity || 'None'}" [${c.green}${c.bold}${(prof.presence || 'online').toUpperCase()}${c.reset}]`);
-    console.log(`  AI Engine:  ${c.bold}${env.provider.toUpperCase()}${c.reset} [${env.model}] (Gemini Fallback: active)`);
-    console.log(`  Data:       ${c.magenta}${data.deckCount} study deck(s)${c.reset} (${data.cardCount} cards) | ${c.blue}${data.factCount} fact(s)${c.reset} | ${c.gray}${data.memoryCount || 0} recent turns${c.reset}`);
-    console.log(`  Directory:  ${c.dim}${ROOT_DIR}${c.reset}`);
-    console.log(`${c.cyan}----------------------------------------------------------------------${c.reset}`);
+    const hostTag = status.env.deploymentMode === 'cloud'
+        ? `${c.cyan}CLOUD 24/7${c.reset}`
+        : `${c.green}LOCAL PC${c.reset}  (Cloud 24/7: ${c.yellow}Placeholder / Not Configured${c.reset})`;
 
-    return isRunning;
+    const secTag = status.security.locked
+        ? `${c.green}LOCKED${c.reset} (@${status.security.ownerUsername} / ${status.security.ownerId}${status.security.requireDmOnly ? ' • DM-Only Vault' : ''})`
+        : `${c.yellow}UNCONFIGURED${c.reset}`;
+
+    const activeModel = status.env.provider === 'gemini' ? status.env.geminiModel : status.env.model;
+
+    console.log(`\n${c.cyan}${c.bold}========================================================================${c.reset}`);
+    console.log(`                   ${c.yellow}${c.bold}⚡ ZENBOT CONTROL CENTER v2.0 ⚡${c.reset}`);
+    console.log(`${c.cyan}${c.bold}========================================================================${c.reset}`);
+    console.log(`  Status:       ${statusTag}`);
+    console.log(`  Host Mode:    ${hostTag}`);
+    console.log(`  Security:     ${secTag}`);
+    console.log(`  Presence:     ${c.yellow}${status.profile.activityType || 'Playing'}${c.reset} "${status.profile.activity || 'None'}" [${c.bold}${(status.profile.presence || 'online').toUpperCase()}${c.reset}]`);
+    console.log(`  AI Engine:    ${c.bold}${status.env.provider.toUpperCase()}${c.reset} [${activeModel}] (Auto-Failover: active)`);
+    console.log(`  Memory & DB:  ${c.magenta}${status.data.deckCount} deck(s)${c.reset} (${status.data.cardCount} cards) | ${c.blue}${status.data.factCount} fact(s)${c.reset} | ${c.cyan}${status.data.activeAutomationsCount}/${status.data.automationsCount} auto(s)${c.reset} | FTS5: ${status.data.sqliteSizeKB} KB`);
+    console.log(`  Desktop App:  ${status.appRunning ? `${c.green}Running (http://127.0.0.1:4789)${c.reset}` : `${c.dim}Closed (run option [6] or ZenBot App.vbs)${c.reset}`}`);
+    console.log(`  Directory:    ${c.dim}${ROOT_DIR}${c.reset}`);
+    console.log(`${c.cyan}------------------------------------------------------------------------${c.reset}`);
+
+    return status.mode === 'ONLINE';
+}
+
+function killPidList(procs, { silent = false } = {}) {
+    for (const p of procs) {
+        try {
+            execSync(`taskkill /pid ${p.ProcessId} /f /t`, { stdio: 'ignore' });
+            if (!silent) console.log(`  ${c.green}✓ Terminated PID ${p.ProcessId}${c.reset}`);
+        } catch (e) {
+            if (!silent) console.log(`  ${c.yellow}! PID ${p.ProcessId} already exited${c.reset}`);
+        }
+    }
+}
+
+/**
+ * Stops any running ZenBot main and/or maintenance processes
+ */
+function stopBot({ includeMaintenance = true, silent = false } = {}) {
+    const mainProcs = findZenProcesses();
+    const maintProcs = includeMaintenance ? findMaintenanceProcesses() : [];
+    const total = mainProcs.length + maintProcs.length;
+
+    if (total === 0) {
+        if (!silent) console.log(`\n${c.yellow}[*] ZenBot is already offline.${c.reset}`);
+        if (fs.existsSync(PID_FILE)) try { fs.unlinkSync(PID_FILE); } catch (e) {}
+        if (includeMaintenance && fs.existsSync(MAINT_STATE_FILE)) {
+            try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
+        }
+        return { success: true, stoppedCount: 0 };
+    }
+
+    if (!silent) console.log(`\n${c.yellow}[*] Stopping ${total} ZenBot process(es)...${c.reset}`);
+    killPidList(mainProcs, { silent });
+    killPidList(maintProcs, { silent });
+
+    try {
+        execSync('taskkill /fi "WINDOWTITLE eq ZenBot Live Console*" /f /t', { stdio: 'ignore' });
+    } catch (e) {}
+
+    if (fs.existsSync(PID_FILE)) {
+        try { fs.unlinkSync(PID_FILE); } catch (e) {}
+    }
+    if (includeMaintenance && fs.existsSync(MAINT_STATE_FILE)) {
+        try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
+    }
+
+    if (!silent) console.log(`${c.green}${c.bold}[✓] ZenBot has been turned OFF.${c.reset}`);
+    return { success: true, stoppedCount: total };
+}
+
+/**
+ * Switches ZenBot into standalone Maintenance Mode responder.
+ */
+function startMaintenance(reason = 'Upgrading systems & applying improvements', { silent = false } = {}) {
+    const cleanReason = String(reason || '').trim() || 'Upgrading systems & applying improvements';
+    // Stop main bot and any stale maintenance responder cleanly
+    stopBot({ includeMaintenance: true, silent: true });
+
+    ensureDataDir();
+    const child = spawn('node', ['scripts/maintenance-mode.js', '--reason', cleanReason], {
+        cwd: ROOT_DIR,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+    });
+    child.unref();
+
+    if (!silent) {
+        console.log(`\n${c.yellow}${c.bold}[🛠️] ZenBot switched to MAINTENANCE MODE!${c.reset}`);
+        console.log(`  PID:     ${child.pid}`);
+        console.log(`  Status:  DND — "🛠️ Under Maintenance — Back soon!"`);
+        console.log(`  Notice:  "${cleanReason}"`);
+    }
+    return { success: true, mode: 'MAINTENANCE', pid: child.pid, reason: cleanReason };
 }
 
 /**
  * Launches ZenBot in a dedicated Live Console window.
- * The Control Center menu remains completely active in this window!
  */
-function startLiveWindow() {
-    const procs = findZenProcesses();
-    if (procs.length > 0) {
-        console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
-        console.log(`To stop: choose option [3] or type 'off'.`);
-        return;
+function startLiveWindow({ silent = false } = {}) {
+    // Automatically clear Maintenance Mode when starting full ZenBot
+    const maintProcs = findMaintenanceProcesses();
+    if (maintProcs.length > 0) {
+        killPidList(maintProcs, { silent: true });
+        if (fs.existsSync(MAINT_STATE_FILE)) try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
     }
 
-    console.log(`\n${c.green}[+] Opening ZenBot Live Console in a new window...${c.reset}`);
-    const child = spawn('cmd.exe', ['/c', 'start', 'ZenBot Live Console', 'cmd.exe', '/k', 'title ZenBot Live Console && echo [ZenBot Live Console] && echo Press Ctrl+C to stop or choose option [3] / run "zen.bat off" in Control Center. && echo. && node index.js && echo. && echo ZenBot exited. Press any key to close this window... && pause >nul && exit'], {
+    const procs = findZenProcesses();
+    if (procs.length > 0) {
+        if (!silent) {
+            console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
+        }
+        return { success: true, alreadyRunning: true, pids: procs.map(p => p.ProcessId) };
+    }
+
+    if (!silent) console.log(`\n${c.green}[+] Opening ZenBot Live Console in a new window...${c.reset}`);
+    const child = spawn('cmd.exe', [
+        '/c', 'start', 'ZenBot Live Console', 'cmd.exe', '/k',
+        'title ZenBot Live Console && echo [ZenBot Live Console] && echo Press Ctrl+C to stop or run "zen.bat off" in Control Center. && echo. && node index.js && echo. && echo ZenBot exited. Press any key to close... && pause >nul && exit'
+    ], {
         cwd: ROOT_DIR,
         detached: true,
         stdio: 'ignore'
     });
     child.unref();
-    console.log(`  ${c.green}✓ Live Console window launched!${c.reset}`);
-    console.log(`  ${c.yellow}Type [3] or 'off' in this menu anytime to stop ZenBot.${c.reset}`);
+    if (!silent) {
+        console.log(`  ${c.green}✓ Live Console window launched!${c.reset}`);
+    }
+    return { success: true, mode: 'LIVE_WINDOW', pid: child.pid };
 }
 
 /**
  * Starts ZenBot directly in the current terminal window.
  */
 function startForeground(callback = null) {
+    const maintProcs = findMaintenanceProcesses();
+    if (maintProcs.length > 0) {
+        killPidList(maintProcs, { silent: true });
+        if (fs.existsSync(MAINT_STATE_FILE)) try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
+    }
+
     const procs = findZenProcesses();
     if (procs.length > 0) {
         console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
-        console.log(`To stop: choose option [3] or type 'off'.`);
         if (callback) callback();
         return;
     }
@@ -296,116 +671,226 @@ function startForeground(callback = null) {
 }
 
 /**
- * Starts ZenBot as a background daemon
+ * Starts ZenBot as a silent background daemon (logger.js tees directly to data/zenbot.log)
  */
-function startBackground() {
+function startBackground({ silent = false } = {}) {
+    const maintProcs = findMaintenanceProcesses();
+    if (maintProcs.length > 0) {
+        killPidList(maintProcs, { silent: true });
+        if (fs.existsSync(MAINT_STATE_FILE)) try { fs.unlinkSync(MAINT_STATE_FILE); } catch (e) {}
+    }
+
     const procs = findZenProcesses();
     if (procs.length > 0) {
-        console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
-        return;
+        if (!silent) {
+            console.log(`\n${c.yellow}[!] ZenBot is already running (PID: ${procs.map(p => p.ProcessId).join(', ')}).${c.reset}`);
+        }
+        return { success: true, alreadyRunning: true, pids: procs.map(p => p.ProcessId) };
     }
 
-    if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-
-    const child = spawn('cmd.exe', ['/c', `node index.js >> "${LOG_FILE}" 2>&1`], {
+    ensureDataDir();
+    const child = spawn('node', ['index.js'], {
         cwd: ROOT_DIR,
         detached: true,
         stdio: 'ignore',
         windowsHide: true
     });
-
     child.unref();
 
-    console.log(`\n${c.green}${c.bold}[✓] ZenBot launched in Background Daemon mode!${c.reset}`);
-    console.log(`  PID:        ${child.pid}`);
-    console.log(`  Log File:   ${c.cyan}${LOG_FILE}${c.reset}`);
-    console.log(`  To stop:    Run 'start-zenbot.bat off' or choose option [3] in menu.`);
-}
-
-/**
- * Stops any running ZenBot processes
- */
-function stopBot() {
-    const procs = findZenProcesses();
-    if (procs.length === 0) {
-        console.log(`\n${c.yellow}[*] ZenBot is not currently running.${c.reset}`);
-        if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE);
-        return;
-    }
-
-    console.log(`\n${c.yellow}[*] Stopping ${procs.length} ZenBot process(es)...${c.reset}`);
-    for (const p of procs) {
-        try {
-            execSync(`taskkill /pid ${p.ProcessId} /f /t`, { stdio: 'ignore' });
-            console.log(`  ${c.green}✓ Terminated PID ${p.ProcessId}${c.reset}`);
-        } catch (e) {
-            console.log(`  ${c.red}✗ Failed to terminate PID ${p.ProcessId}: ${e.message}${c.reset}`);
-        }
-    }
-
     try {
-        execSync('taskkill /fi "WINDOWTITLE eq ZenBot Live Console*" /f /t', { stdio: 'ignore' });
+        fs.writeFileSync(PID_FILE, String(child.pid), 'utf8');
     } catch (e) {}
 
-    if (fs.existsSync(PID_FILE)) {
-        try { fs.unlinkSync(PID_FILE); } catch (e) {}
+    if (!silent) {
+        console.log(`\n${c.green}${c.bold}[✓] ZenBot launched in Background Daemon mode!${c.reset}`);
+        console.log(`  PID:        ${child.pid}`);
+        console.log(`  Log File:   ${c.cyan}${LOG_FILE}${c.reset}`);
+        console.log(`  To stop:    Run 'zen.bat off' or switch to Maintenance Mode [3].`);
     }
-
-    console.log(`${c.green}${c.bold}[✓] ZenBot has been turned OFF.${c.reset}`);
+    return { success: true, mode: 'BACKGROUND', pid: child.pid };
 }
 
 /**
- * Restarts ZenBot
+ * Restarts ZenBot cleanly
  */
-function restartBot(bg = false) {
-    console.log(`\n${c.cyan}[*] Restarting ZenBot...${c.reset}`);
-    stopBot();
-    setTimeout(() => {
-        if (bg) {
-            startBackground();
-        } else {
-            startLiveWindow();
-        }
-    }, 1200);
+function restartBot(bg = true, { silent = false } = {}) {
+    if (!silent) console.log(`\n${c.cyan}[*] Restarting ZenBot...${c.reset}`);
+    stopBot({ includeMaintenance: true, silent });
+    return new Promise((resolve) => {
+        setTimeout(() => {
+            const res = bg ? startBackground({ silent }) : startLiveWindow({ silent });
+            resolve(res);
+        }, 900);
+    });
 }
 
 /**
  * Displays recent log entries
  */
-function showLogs() {
-    if (!fs.existsSync(LOG_FILE)) {
-        console.log(`\n${c.yellow}[!] No background log file found at ${LOG_FILE}.${c.reset}`);
+function showLogs(count = 40) {
+    const lines = readLogLines(count);
+    if (lines.length === 0) {
+        console.log(`\n${c.yellow}[!] No log entries yet in ${LOG_FILE}.${c.reset}`);
         return;
     }
 
-    try {
-        const content = fs.readFileSync(LOG_FILE, 'utf8');
-        const lines = content.trim().split(/\r?\n/);
-        const lastLines = lines.slice(-35);
-        console.log(`\n${c.cyan}--- Last 35 lines of ${LOG_FILE} ---${c.reset}`);
-        console.log(lastLines.join('\n'));
-        console.log(`${c.cyan}--- End of logs ---${c.reset}\n`);
-    } catch (e) {
-        console.log(`\n${c.red}Failed to read log file: ${e.message}${c.reset}`);
-    }
+    console.log(`\n${c.cyan}--- Last ${lines.length} lines of ${LOG_FILE} ---${c.reset}`);
+    console.log(lines.join('\n'));
+    console.log(`${c.cyan}--- End of logs ---${c.reset}\n`);
 }
 
 /**
  * Registers Discord slash commands
  */
-function registerSlash() {
-    console.log(`\n${c.cyan}[*] Synchronizing Discord Slash Commands...${c.reset}`);
+function registerSlash({ quiet = false } = {}) {
+    if (!quiet) console.log(`\n${c.cyan}[*] Synchronizing Discord Slash Commands...${c.reset}`);
     try {
-        execSync('node -e "require(\'./src/handlers/slashCommands\').registerSlashCommands(require(\'./src/config\'))"', {
+        const out = execSync('node -e "require(\'./src/handlers/slashCommands\').registerSlashCommands(require(\'./src/config\'))"', {
             cwd: ROOT_DIR,
-            stdio: 'inherit'
+            encoding: 'utf8',
+            stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit'
         });
-        console.log(`\n${c.green}[✓] Slash command registration finished.${c.reset}`);
+        if (!quiet) console.log(`\n${c.green}[✓] Slash command registration finished.${c.reset}`);
+        return { success: true, output: out || 'Slash commands registered.' };
     } catch (e) {
-        console.log(`\n${c.red}[✗] Error registering slash commands: ${e.message}${c.reset}`);
+        if (!quiet) console.log(`\n${c.red}[✗] Error registering slash commands: ${e.message}${c.reset}`);
+        return { success: false, error: e.message };
     }
+}
+
+/**
+ * Launches the Local Desktop Control Center App
+ */
+function launchDesktopApp({ silent = false } = {}) {
+    const existing = findDesktopAppProcesses();
+    if (existing.length > 0) {
+        if (!silent) console.log(`\n${c.cyan}[*] ZenBot Desktop App server already running — opening window...${c.reset}`);
+        try {
+            spawn('cmd.exe', ['/c', 'start', '""', 'http://127.0.0.1:4789'], {
+                cwd: ROOT_DIR,
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true
+            }).unref();
+        } catch (e) {}
+        return { success: true, alreadyRunning: true, url: 'http://127.0.0.1:4789' };
+    }
+
+    if (!silent) console.log(`\n${c.green}[+] Launching ZenBot Local Desktop App...${c.reset}`);
+    const child = spawn('node', ['scripts/desktop-app.js'], {
+        cwd: ROOT_DIR,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+    });
+    child.unref();
+    return { success: true, pid: child.pid, url: 'http://127.0.0.1:4789' };
+}
+
+/**
+ * Creates a Desktop shortcut for ZenBot App.vbs
+ */
+function createDesktopShortcut() {
+    try {
+        const vbsPath = path.join(ROOT_DIR, 'ZenBot App.vbs');
+        if (!fs.existsSync(vbsPath)) {
+            return { success: false, error: 'ZenBot App.vbs not found in workspace root.' };
+        }
+        const ps = [
+            `$s = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\ZenBot Control Center.lnk');`,
+            `$s.TargetPath = 'wscript.exe';`,
+            `$s.Arguments = '"${vbsPath}"';`,
+            `$s.WorkingDirectory = '${ROOT_DIR}';`,
+            `$s.Description = 'Open ZenBot Local Control Center App';`,
+            `$s.Save()`
+        ].join(' ');
+        execSync(`powershell.exe -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`, {
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        return { success: true, shortcutName: 'ZenBot Control Center.lnk' };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+}
+
+function toggleAutostart(install = true, mode = 'local') {
+    if (!fs.existsSync(AUTOSTART_SCRIPT)) {
+        return { success: false, error: 'deploy/install-windows-autostart.ps1 not found.' };
+    }
+    try {
+        const args = install
+            ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', AUTOSTART_SCRIPT, '-Mode', mode]
+            : ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', AUTOSTART_SCRIPT, '-Uninstall'];
+        const out = execSync(`powershell.exe ${args.map(a => `"${a}"`).join(' ')}`, {
+            cwd: ROOT_DIR,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        return { success: true, output: out.trim() };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+}
+
+/**
+ * Sub-menu for Cloud 24/7 Placeholder setup
+ */
+function manageCloudPlaceholder(rl, backCallback) {
+    const cloud = getCloudPlaceholderConfig();
+    console.log(`\n${c.blue}${c.bold}========================================================================${c.reset}`);
+    console.log(`           ${c.yellow}☁️  CLOUD 24/7 DEPLOYMENT (PLACEHOLDER — NOT CONFIGURED)  ☁️${c.reset}`);
+    console.log(`${c.blue}${c.bold}========================================================================${c.reset}`);
+    console.log(`  Status:       ${c.yellow}PLACEHOLDER ONLY (Local PC Mode Active)${c.reset}`);
+    console.log(`  Provider:     ${cloud.provider}`);
+    console.log(`  Region:       ${cloud.region}`);
+    console.log(`  VM Host:      ${cloud.vmHost || '(not set yet)'}`);
+    console.log(`  PC Bridge:    ${cloud.bridgeUrl || '(not set yet)'}`);
+    console.log(`  Guide:        ${c.cyan}${CLOUD_GUIDE_FILE}${c.reset}`);
+    console.log(`${c.blue}------------------------------------------------------------------------${c.reset}`);
+    console.log(`  ${c.bold}[1]${c.reset} Edit Placeholder Cloud Provider / Region`);
+    console.log(`  ${c.bold}[2]${c.reset} Set Placeholder VM Host / Bridge URL`);
+    console.log(`  ${c.bold}[3]${c.reset} Open Cloud Deployment Guide (deploy/CLOUD_DEPLOY_GUIDE.md)`);
+    console.log(`  ${c.bold}[0]${c.reset} Return to Main Menu`);
+    console.log(`${c.blue}------------------------------------------------------------------------${c.reset}`);
+
+    rl.question(`\n${c.bold}Cloud>${c.reset} `, (ans) => {
+        const ch = ans.trim();
+        if (ch === '1') {
+            rl.question(`Placeholder Provider (e.g. Oracle Cloud Always Free): `, (prov) => {
+                rl.question(`Placeholder Region (e.g. ap-singapore-1): `, (reg) => {
+                    saveCloudPlaceholderConfig({
+                        provider: prov.trim() || cloud.provider,
+                        region: reg.trim() || cloud.region
+                    });
+                    console.log(`\n${c.green}✓ Saved placeholder Cloud metadata.${c.reset}`);
+                    setTimeout(() => manageCloudPlaceholder(rl, backCallback), 900);
+                });
+            });
+        } else if (ch === '2') {
+            rl.question(`Placeholder VM Host / IP (optional): `, (host) => {
+                rl.question(`Placeholder PC Bridge WSS URL (optional): `, (bridge) => {
+                    saveCloudPlaceholderConfig({
+                        vmHost: host.trim(),
+                        bridgeUrl: bridge.trim()
+                    });
+                    console.log(`\n${c.green}✓ Saved placeholder Cloud endpoint preview.${c.reset}`);
+                    setTimeout(() => manageCloudPlaceholder(rl, backCallback), 900);
+                });
+            });
+        } else if (ch === '3') {
+            try {
+                spawn('cmd.exe', ['/c', 'start', '""', CLOUD_GUIDE_FILE], { detached: true, stdio: 'ignore' }).unref();
+                console.log(`\n${c.green}✓ Opened deploy/CLOUD_DEPLOY_GUIDE.md.${c.reset}`);
+            } catch (e) {
+                console.log(`\n${c.yellow}Guide located at: ${CLOUD_GUIDE_FILE}${c.reset}`);
+            }
+            setTimeout(() => manageCloudPlaceholder(rl, backCallback), 1000);
+        } else if (ch === '0' || ch === 'back' || ch === 'exit') {
+            backCallback();
+        } else {
+            setTimeout(() => manageCloudPlaceholder(rl, backCallback), 600);
+        }
+    });
 }
 
 /**
@@ -413,69 +898,57 @@ function registerSlash() {
  */
 function manageBotProfile(rl, backCallback) {
     const prof = getBotProfile();
-    console.log(`\n${c.magenta}${c.bold}======================================================================${c.reset}`);
+    console.log(`\n${c.magenta}${c.bold}========================================================================${c.reset}`);
     console.log(`                   ${c.yellow}🤖 BOT DISCORD PROFILE & PRESENCE 🤖${c.reset}`);
-    console.log(`${c.magenta}${c.bold}======================================================================${c.reset}`);
-    console.log(`  Current Activity: ${c.bold}${prof.activityType || 'Watching'}${c.reset} "${c.cyan}${prof.activity || 'None'}${c.reset}"`);
+    console.log(`${c.magenta}${c.bold}========================================================================${c.reset}`);
+    console.log(`  Current Activity: ${c.bold}${prof.activityType || 'Playing'}${c.reset} "${c.cyan}${prof.activity || 'None'}${c.reset}"`);
     console.log(`  Current Presence: ${c.green}${c.bold}${(prof.presence || 'online').toUpperCase()}${c.reset}`);
     console.log(`  Current Bio:      ${c.dim}${prof.bio ? prof.bio.slice(0, 100) : '(No bio set)'}${c.reset}`);
-    console.log(`${c.magenta}----------------------------------------------------------------------${c.reset}`);
+    console.log(`${c.magenta}------------------------------------------------------------------------${c.reset}`);
     console.log(`  ${c.bold}[1]${c.reset} Change Status / Activity Name`);
     console.log(`  ${c.bold}[2]${c.reset} Change Activity Type (Watching / Playing / Listening / Competing)`);
     console.log(`  ${c.bold}[3]${c.reset} Change Online Presence (Online / Idle / DND)`);
     console.log(`  ${c.bold}[4]${c.reset} Change Application Bio / About Me (Syncs to Discord)`);
     console.log(`  ${c.bold}[0]${c.reset} Return to Main Menu`);
-    console.log(`${c.magenta}----------------------------------------------------------------------${c.reset}`);
+    console.log(`${c.magenta}------------------------------------------------------------------------${c.reset}`);
 
     rl.question(`\n${c.bold}Profile>${c.reset} `, async (ans) => {
         const choice = ans.trim();
         switch (choice) {
             case '1':
-                rl.question(`\nEnter new activity text (e.g. Bisaya si Ed | /help): `, (text) => {
+                rl.question(`\nEnter new activity text (e.g. trying my best | !help): `, (text) => {
                     const clean = text.trim();
                     if (clean) {
                         saveBotProfile({ activity: clean });
                         console.log(`\n${c.green}✓ Status name updated to: "${clean}"${c.reset}`);
-                        console.log(`${c.dim}(Live bot will auto-reload presence within seconds)${c.reset}`);
                     }
-                    setTimeout(() => manageBotProfile(rl, backCallback), 1000);
+                    setTimeout(() => manageBotProfile(rl, backCallback), 900);
                 });
                 break;
 
             case '2':
-                console.log(`\nSelect Activity Type:`);
-                console.log(`  [1] Watching`);
-                console.log(`  [2] Playing`);
-                console.log(`  [3] Listening to`);
-                console.log(`  [4] Competing in`);
+                console.log(`\nSelect Activity Type:\n  [1] Watching  [2] Playing  [3] Listening to  [4] Competing in`);
                 rl.question(`Choice (1-4): `, (typeChoice) => {
                     const map = { '1': 'Watching', '2': 'Playing', '3': 'Listening', '4': 'Competing' };
                     const selected = map[typeChoice.trim()];
                     if (selected) {
                         saveBotProfile({ activityType: selected });
                         console.log(`\n${c.green}✓ Activity type updated to: ${selected}${c.reset}`);
-                    } else {
-                        console.log(`\n${c.yellow}Invalid choice.${c.reset}`);
                     }
-                    setTimeout(() => manageBotProfile(rl, backCallback), 1000);
+                    setTimeout(() => manageBotProfile(rl, backCallback), 900);
                 });
                 break;
 
             case '3':
-                console.log(`\nSelect Presence Status:`);
-                console.log(`  [1] Online (Green)`);
-                console.log(`  [2] Idle (Orange)`);
-                console.log(`  [3] Do Not Disturb (Red)`);
+                console.log(`\nSelect Presence Status:\n  [1] Online  [2] Idle  [3] Do Not Disturb`);
                 rl.question(`Choice (1-3): `, (pChoice) => {
                     const map = { '1': 'online', '2': 'idle', '3': 'dnd' };
                     const selected = map[pChoice.trim()];
                     if (selected) {
                         saveBotProfile({ presence: selected });
                         console.log(`\n${c.green}✓ Presence updated to: ${selected.toUpperCase()}${c.reset}`);
-                    } else {
-                        console.log(`\n${c.yellow}Invalid choice.${c.reset}`);
                     }
-                    setTimeout(() => manageBotProfile(rl, backCallback), 1000);
+                    setTimeout(() => manageBotProfile(rl, backCallback), 900);
                 });
                 break;
 
@@ -486,7 +959,7 @@ function manageBotProfile(rl, backCallback) {
                         saveBotProfile({ bio: clean });
                         await updateBioRemote(clean);
                     }
-                    setTimeout(() => manageBotProfile(rl, backCallback), 1500);
+                    setTimeout(() => manageBotProfile(rl, backCallback), 1200);
                 });
                 break;
 
@@ -497,8 +970,7 @@ function manageBotProfile(rl, backCallback) {
                 break;
 
             default:
-                console.log(`\n${c.yellow}Unknown option.${c.reset}`);
-                setTimeout(() => manageBotProfile(rl, backCallback), 1000);
+                setTimeout(() => manageBotProfile(rl, backCallback), 800);
                 break;
         }
     });
@@ -515,19 +987,21 @@ function runMenu() {
 
     function showPrompt() {
         printStatus();
-        console.log(`  ${c.bold}[1]${c.reset} Turn ON  (Live Console Window - keeps Control Center active)`);
-        console.log(`  ${c.bold}[2]${c.reset} Turn ON  (Background Daemon - Silent)`);
-        console.log(`  ${c.bold}[3]${c.reset} Turn OFF (Stop ZenBot)`);
-        console.log(`  ${c.bold}[4]${c.reset} Restart ZenBot`);
-        console.log(`  ${c.bold}[5]${c.reset} Refresh Status`);
-        console.log(`  ${c.bold}[6]${c.reset} Sync / Register Slash Commands`);
-        console.log(`  ${c.bold}[7]${c.reset} View Daemon Logs`);
-        console.log(`  ${c.bold}[8]${c.reset} Run in Current Window (Foreground)`);
-        console.log(`  ${c.bold}[9]${c.reset} Manage Discord Profile (Status / Bio / Presence)`);
-        console.log(`  ${c.bold}[0]${c.reset} Exit Control Center`);
-        console.log(`${c.cyan}----------------------------------------------------------------------${c.reset}`);
+        console.log(`  ${c.bold}[1]${c.reset} Turn ON  (Live Console Window)`);
+        console.log(`  ${c.bold}[2]${c.reset} Turn ON  (Silent Background Daemon)`);
+        console.log(`  ${c.bold}[3]${c.reset} Enter MAINTENANCE Mode (DND status + auto-reply to mentions/DMs)`);
+        console.log(`  ${c.bold}[4]${c.reset} Turn OFF (Stop Bot & Maintenance Responder)`);
+        console.log(`  ${c.bold}[5]${c.reset} Restart Bot`);
+        console.log(`  ${c.bold}[6]${c.reset} ${c.cyan}${c.bold}Open Local Desktop App${c.reset} (Visual Control Center)`);
+        console.log(`  ${c.bold}[7]${c.reset} Cloud 24/7 Control ${c.yellow}[Placeholder — Not Configured]${c.reset}`);
+        console.log(`  ${c.bold}[8]${c.reset} View Recent Logs (${c.dim}data/zenbot.log${c.reset})`);
+        console.log(`  ${c.bold}[9]${c.reset} Switch Default AI Provider (Groq <-> Gemini) or Sync Slash Commands`);
+        console.log(`  ${c.bold}[P]${c.reset} Manage Discord Profile / Presence / Bio`);
+        console.log(`  ${c.bold}[W]${c.reset} Desktop Shortcut / Windows Auto-Start`);
+        console.log(`  ${c.bold}[R]${c.reset} Refresh Status   ${c.bold}[0]${c.reset} Exit`);
+        console.log(`${c.cyan}------------------------------------------------------------------------${c.reset}`);
 
-        rl.question(`\n${c.bold}ZenBot>${c.reset} `, (answer) => {
+        rl.question(`\n${c.bold}ZenBot>${c.reset} `, async (answer) => {
             const cmd = answer.trim().toLowerCase();
 
             switch (cmd) {
@@ -536,7 +1010,7 @@ function runMenu() {
                 case 'start':
                 case 'win':
                     startLiveWindow();
-                    setTimeout(showPrompt, 1500);
+                    setTimeout(showPrompt, 1200);
                     break;
 
                 case '2':
@@ -544,70 +1018,116 @@ function runMenu() {
                 case 'background':
                 case 'daemon':
                     startBackground();
-                    setTimeout(showPrompt, 1500);
-                    break;
-
-                case '3':
-                case 'off':
-                case 'stop':
-                    stopBot();
                     setTimeout(showPrompt, 1200);
                     break;
 
-                case '4':
-                case 'restart':
-                    stopBot();
-                    setTimeout(() => {
-                        startLiveWindow();
-                        setTimeout(showPrompt, 1500);
-                    }, 1200);
-                    break;
-
-                case '5':
-                case 'status':
-                    showPrompt();
-                    break;
-
-                case '6':
-                case 'slash':
-                case 'register':
-                    registerSlash();
-                    setTimeout(showPrompt, 2000);
-                    break;
-
-                case '7':
-                case 'logs':
-                case 'log':
-                    showLogs();
-                    setTimeout(showPrompt, 2000);
-                    break;
-
-                case '8':
-                case 'fg':
-                    rl.close();
-                    startForeground(() => {
-                        runMenu();
+                case '3':
+                case 'maint':
+                case 'maintenance':
+                    rl.question(`Maintenance reason (Enter for default): `, (reason) => {
+                        startMaintenance(reason);
+                        setTimeout(showPrompt, 1400);
                     });
                     break;
 
+                case '4':
+                case 'off':
+                case 'stop':
+                    stopBot();
+                    setTimeout(showPrompt, 1000);
+                    break;
+
+                case '5':
+                case 'restart':
+                    await restartBot(true);
+                    setTimeout(showPrompt, 1200);
+                    break;
+
+                case '6':
+                case 'app':
+                case 'ui':
+                    launchDesktopApp();
+                    setTimeout(showPrompt, 1200);
+                    break;
+
+                case '7':
+                case 'cloud':
+                    manageCloudPlaceholder(rl, () => showPrompt());
+                    break;
+
+                case '8':
+                case 'logs':
+                case 'log':
+                    showLogs();
+                    setTimeout(showPrompt, 1200);
+                    break;
+
                 case '9':
+                case 'provider':
+                case 'slash':
+                    rl.question(`Action — [g]roq, g[e]mini, or [s]ync slash commands: `, (sub) => {
+                        const s = sub.trim().toLowerCase();
+                        if (s === 'g' || s === 'groq') {
+                            const res = setDefaultProvider('groq');
+                            console.log(res.success ? `\n${c.green}✓ Default AI switched to GROQ (restart bot to apply).${c.reset}` : `\n${c.red}${res.error}${c.reset}`);
+                        } else if (s === 'e' || s === 'gemini') {
+                            const res = setDefaultProvider('gemini');
+                            console.log(res.success ? `\n${c.green}✓ Default AI switched to GEMINI (restart bot to apply).${c.reset}` : `\n${c.red}${res.error}${c.reset}`);
+                        } else if (s === 's' || s === 'slash') {
+                            registerSlash();
+                        }
+                        setTimeout(showPrompt, 1200);
+                    });
+                    break;
+
+                case 'p':
                 case 'profile':
                 case 'bot':
                     manageBotProfile(rl, () => showPrompt());
+                    break;
+
+                case 'w':
+                case 'shortcut':
+                case 'autostart':
+                    rl.question(`[1] Create Desktop App Shortcut, [2] Install Windows Auto-Start, [3] Remove Auto-Start: `, (sub) => {
+                        const s = sub.trim();
+                        if (s === '1') {
+                            const res = createDesktopShortcut();
+                            console.log(res.success ? `\n${c.green}✓ Created Desktop shortcut: ${res.shortcutName}${c.reset}` : `\n${c.red}${res.error}${c.reset}`);
+                        } else if (s === '2') {
+                            const res = toggleAutostart(true, 'local');
+                            console.log(res.success ? `\n${c.green}✓ Installed Windows Auto-Start (local mode).${c.reset}` : `\n${c.red}${res.error}${c.reset}`);
+                        } else if (s === '3') {
+                            const res = toggleAutostart(false);
+                            console.log(res.success ? `\n${c.green}✓ Removed Windows Auto-Start task.${c.reset}` : `\n${c.red}${res.error}${c.reset}`);
+                        }
+                        setTimeout(showPrompt, 1200);
+                    });
+                    break;
+
+                case 'r':
+                case 'status':
+                case 'refresh':
+                    showPrompt();
+                    break;
+
+                case 'fg':
+                    rl.close();
+                    startForeground(() => runMenu());
                     break;
 
                 case '0':
                 case 'exit':
                 case 'quit':
                 case 'q':
-                    console.log(`\n${c.green}Goodbye! ZenBot operations intact.${c.reset}\n`);
+                    console.log(`\n${c.green}Goodbye! ZenBot background processes remain active if running.${c.reset}\n`);
                     rl.close();
                     process.exit(0);
                     break;
 
                 default:
-                    console.log(`\n${c.yellow}Unknown option "${answer}". Choose 0-9 or on/off/restart.${c.reset}`);
-                    setTimeout(showPrompt, 1500);
+                    console.log(`\n${c.yellow}Unknown option "${answer}".${c.reset}`);
+                    setTimeout(showPrompt, 900);
                     break;
             }
         });
@@ -616,125 +1136,190 @@ function runMenu() {
     showPrompt();
 }
 
-// CLI argument handling
-const arg = (process.argv[2] || '').toLowerCase();
+if (require.main === module) {
+    const arg = (process.argv[2] || '').toLowerCase();
 
-switch (arg) {
-    case '1':
-    case 'on':
-    case 'start':
-    case 'win':
-        startLiveWindow();
-        break;
+    switch (arg) {
+        case '1':
+        case 'on':
+        case 'start':
+        case 'win':
+            startLiveWindow();
+            break;
 
-    case '8':
-    case 'fg':
-    case 'foreground':
-        startForeground();
-        break;
+        case '2':
+        case 'bg':
+        case 'background':
+        case 'daemon':
+            startBackground();
+            break;
 
-    case '2':
-    case 'bg':
-    case 'background':
-    case 'daemon':
-        startBackground();
-        break;
+        case 'fg':
+        case 'foreground':
+            startForeground();
+            break;
 
-    case '3':
-    case 'off':
-    case 'stop':
-        stopBot();
-        break;
+        case '3':
+        case 'maint':
+        case 'maintenance':
+            startMaintenance(process.argv.slice(3).join(' '));
+            break;
 
-    case '4':
-    case 'restart':
-        restartBot(process.argv.includes('bg') || process.argv.includes('--bg') || process.argv.includes('-bg'));
-        break;
+        case '4':
+        case 'off':
+        case 'stop':
+            stopBot();
+            break;
 
-    case '5':
-    case 'status':
-        printStatus(true);
-        break;
+        case '5':
+        case 'restart':
+            restartBot(!process.argv.includes('--live'));
+            break;
 
-    case '6':
-    case 'register':
-    case 'slash':
-        registerSlash();
-        break;
+        case '6':
+        case 'app':
+        case 'ui':
+            launchDesktopApp();
+            break;
 
-    case '7':
-    case 'logs':
-    case 'log':
-        showLogs();
-        break;
+        case 'cloud':
+            console.log(JSON.stringify(getCloudPlaceholderConfig(), null, 2));
+            break;
 
-    case 'bot':
-    case 'profile':
-    case 'bot-profile': {
-        const prof = getBotProfile();
-        console.log(`\n${c.magenta}======================================================================${c.reset}`);
-        console.log(`                   ${c.yellow}🤖 BOT DISCORD PROFILE & PRESENCE 🤖${c.reset}`);
-        console.log(`${c.magenta}======================================================================${c.reset}`);
-        console.log(`  Status Name:   "${prof.activity || 'None'}"`);
-        console.log(`  Activity Type: ${prof.activityType || 'Watching'}`);
-        console.log(`  Presence:      ${(prof.presence || 'online').toUpperCase()}`);
-        console.log(`  Bio/About Me:  ${prof.bio || '(None)'}`);
-        console.log(`${c.magenta}======================================================================${c.reset}\n`);
-        break;
-    }
+        case 'status':
+            printStatus();
+            break;
 
-    case 'set-status':
-    case 'status-set': {
-        const text = process.argv.slice(3).join(' ').trim();
-        if (!text) {
-            console.log(`\nUsage: node scripts/ctl.js set-status "Your status text"`);
-            process.exit(1);
+        case 'register':
+        case 'slash':
+            registerSlash();
+            break;
+
+        case 'logs':
+        case 'log':
+            showLogs();
+            break;
+
+        case 'provider': {
+            const next = process.argv[3];
+            const res = setDefaultProvider(next);
+            if (res.success) {
+                console.log(`\n${c.green}[✓] Default AI provider updated to: ${res.provider.toUpperCase()}${c.reset}\n`);
+            } else {
+                console.log(`\n${c.red}[✗] ${res.error}${c.reset}\n`);
+                process.exit(1);
+            }
+            break;
         }
-        saveBotProfile({ activity: text });
-        console.log(`\n${c.green}[✓] Updated bot activity to: "${text}"${c.reset}`);
-        console.log(`${c.dim}(Live bot will auto-reload presence within seconds)${c.reset}\n`);
-        break;
-    }
 
-    case 'set-bio':
-    case 'bio-set': {
-        const bio = process.argv.slice(3).join(' ').trim();
-        if (!bio) {
-            console.log(`\nUsage: node scripts/ctl.js set-bio "Your bio text"`);
-            process.exit(1);
+        case 'shortcut': {
+            const res = createDesktopShortcut();
+            if (res.success) {
+                console.log(`\n${c.green}[✓] Created Desktop shortcut: ${res.shortcutName}${c.reset}\n`);
+            } else {
+                console.log(`\n${c.red}[✗] ${res.error}${c.reset}\n`);
+                process.exit(1);
+            }
+            break;
         }
-        saveBotProfile({ bio });
-        updateBioRemote(bio);
-        break;
-    }
 
-    case 'set-presence': {
-        const presence = (process.argv[3] || '').toLowerCase().trim();
-        if (!['online', 'idle', 'dnd'].includes(presence)) {
-            console.log(`\nUsage: node scripts/ctl.js set-presence [online|idle|dnd]`);
-            process.exit(1);
+        case 'autostart': {
+            const sub = (process.argv[3] || 'on').toLowerCase();
+            const res = toggleAutostart(sub !== 'off' && sub !== 'remove' && sub !== 'uninstall', 'local');
+            console.log(res.success ? `\n${c.green}[✓] ${res.output || 'Autostart updated.'}${c.reset}\n` : `\n${c.red}[✗] ${res.error}${c.reset}\n`);
+            break;
         }
-        saveBotProfile({ presence });
-        console.log(`\n${c.green}[✓] Updated bot presence to: ${presence.toUpperCase()}${c.reset}\n`);
-        break;
+
+        case 'bot':
+        case 'profile':
+        case 'bot-profile': {
+            const prof = getBotProfile();
+            console.log(`\n${c.magenta}========================================================================${c.reset}`);
+            console.log(`                   ${c.yellow}🤖 BOT DISCORD PROFILE & PRESENCE 🤖${c.reset}`);
+            console.log(`${c.magenta}========================================================================${c.reset}`);
+            console.log(`  Status Name:   "${prof.activity || 'None'}"`);
+            console.log(`  Activity Type: ${prof.activityType || 'Playing'}`);
+            console.log(`  Presence:      ${(prof.presence || 'online').toUpperCase()}`);
+            console.log(`  Bio/About Me:  ${prof.bio || '(None)'}`);
+            console.log(`${c.magenta}========================================================================${c.reset}\n`);
+            break;
+        }
+
+        case 'set-status':
+        case 'status-set': {
+            const text = process.argv.slice(3).join(' ').trim();
+            if (!text) {
+                console.log(`\nUsage: node scripts/ctl.js set-status "Your status text"`);
+                process.exit(1);
+            }
+            saveBotProfile({ activity: text });
+            console.log(`\n${c.green}[✓] Updated bot activity to: "${text}"${c.reset}\n`);
+            break;
+        }
+
+        case 'set-bio':
+        case 'bio-set': {
+            const bio = process.argv.slice(3).join(' ').trim();
+            if (!bio) {
+                console.log(`\nUsage: node scripts/ctl.js set-bio "Your bio text"`);
+                process.exit(1);
+            }
+            saveBotProfile({ bio });
+            updateBioRemote(bio);
+            break;
+        }
+
+        case 'set-presence': {
+            const presence = (process.argv[3] || '').toLowerCase().trim();
+            if (!['online', 'idle', 'dnd'].includes(presence)) {
+                console.log(`\nUsage: node scripts/ctl.js set-presence [online|idle|dnd]`);
+                process.exit(1);
+            }
+            saveBotProfile({ presence });
+            console.log(`\n${c.green}[✓] Updated bot presence to: ${presence.toUpperCase()}${c.reset}\n`);
+            break;
+        }
+
+        case 'menu':
+        case '':
+            runMenu();
+            break;
+
+        default:
+            console.log(`\nUsage: node scripts/ctl.js [on|bg|fg|maintenance|off|restart|status|app|cloud|logs|slash|provider|shortcut|autostart|profile]`);
+            process.exit(1);
     }
-
-    case 'logs':
-    case 'log':
-        showLogs();
-        break;
-
-    case 'register':
-    case 'slash':
-        registerSlash();
-        break;
-
-    case 'menu':
-    case '':
-        runMenu();
-        break;
-
-    default:
-        console.log(`\nUsage: node scripts/ctl.js [on|off|restart|status|bg|logs|register|bot|set-status|set-bio|set-presence]`);
-        process.exit(1);
 }
+
+module.exports = {
+    ROOT_DIR,
+    DATA_DIR,
+    LOG_FILE,
+    CLOUD_GUIDE_FILE,
+    findZenProcesses,
+    findMaintenanceProcesses,
+    findDesktopAppProcesses,
+    getMaintenanceState,
+    getEnvSummary,
+    setDefaultProvider,
+    getSecuritySummary,
+    getDataSummary,
+    getAutomationsList,
+    getPreferencesList,
+    getCloudPlaceholderConfig,
+    saveCloudPlaceholderConfig,
+    getBotProfile,
+    saveBotProfile,
+    updateBioRemote,
+    readLogLines,
+    getFullStatus,
+    startLiveWindow,
+    startBackground,
+    startMaintenance,
+    stopBot,
+    restartBot,
+    registerSlash,
+    launchDesktopApp,
+    createDesktopShortcut,
+    toggleAutostart
+};

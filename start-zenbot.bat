@@ -1,5 +1,5 @@
 @echo off
-title ZenBot Control Center
+title ZenBot Control Center v2
 cd /d "%~dp0"
 
 :: Check Node.js installation
@@ -24,7 +24,7 @@ if not exist "node_modules\" (
     )
 )
 
-:: Run ZenBot Controller with passed arguments or launch interactive menu
+:: Run ZenBot Controller v2 with passed arguments or launch interactive menu
 node scripts/ctl.js %*
 
 if %ERRORLEVEL% neq 0 (
