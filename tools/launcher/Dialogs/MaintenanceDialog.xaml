@@ -1,0 +1,79 @@
+<Window x:Class="ZenLauncher.Dialogs.MaintenanceDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Maintenance Mode"
+        Icon="pack://application:,,,/Assets/app.ico"
+        Width="540"
+        Height="415"
+        MinWidth="480"
+        MinHeight="380"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        Background="{StaticResource BgPrimary}"
+        Foreground="{StaticResource TextPrimary}">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,14">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock Text="&#xE90F;" FontFamily="{StaticResource IconFontFamily}" FontSize="17" Foreground="{StaticResource StateMaintenance}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <TextBlock x:Name="TitleText" Text="Enter Maintenance Mode" FontSize="17" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+            </StackPanel>
+            <TextBlock Text="Stops the main bot and starts the standalone DND responder so Discord users see a friendly status notice."
+                       FontSize="12" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+        </StackPanel>
+
+        <StackPanel Grid.Row="1" Margin="0,0,0,10">
+            <TextBlock Text="QUICK PRESETS" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMuted}" Margin="0,0,0,6"/>
+            <WrapPanel x:Name="PresetsPanel"/>
+        </StackPanel>
+
+        <StackPanel Grid.Row="2" Margin="0,0,0,12">
+            <TextBlock Text="MAINTENANCE REASON" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMuted}" Margin="0,0,0,6"/>
+            <TextBox x:Name="ReasonTextBox"
+                     FontSize="13"
+                     Padding="10,7"
+                     TextChanged="ReasonTextBox_TextChanged"/>
+        </StackPanel>
+
+        <Border Grid.Row="3"
+                Background="{StaticResource BgHeader}"
+                BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="12,10"
+                Margin="0,0,0,14">
+            <StackPanel>
+                <TextBlock Text="DISCORD REPLY PREVIEW" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource StateMaintenance}" Margin="0,0,0,6"/>
+                <Border Background="#111827" BorderBrush="#B45309" BorderThickness="3,0,0,0" CornerRadius="4" Padding="10,8">
+                    <TextBlock x:Name="PreviewText"
+                               FontSize="12.5"
+                               Foreground="{StaticResource TextPrimary}"
+                               TextWrapping="Wrap"
+                               LineHeight="19"/>
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="Cancel"
+                    Style="{StaticResource SolidDarkSlateButtonStyle}"
+                    MinWidth="92"
+                    Padding="14,8"
+                    Margin="0,0,8,0"
+                    Click="CancelButton_Click"/>
+            <Button x:Name="ConfirmButton"
+                    Content="Enter Maintenance"
+                    Style="{StaticResource SolidAmberButtonStyle}"
+                    MinWidth="150"
+                    Padding="16,8"
+                    Click="ConfirmButton_Click"/>
+        </StackPanel>
+    </Grid>
+</Window>

@@ -1,0 +1,220 @@
+<Window x:Class="ZenLauncher.Dialogs.ConfigKeysDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Config &amp; Keys"
+        Icon="pack://application:,,,/Assets/app.ico"
+        Width="900"
+        Height="640"
+        MinWidth="760"
+        MinHeight="520"
+        WindowStartupLocation="CenterOwner"
+        Background="{StaticResource BgPrimary}"
+        Foreground="{StaticResource TextPrimary}">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock Text="Config &amp; Keys" FontSize="18" FontWeight="SemiBold"/>
+            <TextBlock Text="Secrets stay masked as Set/Missing. One secret may be revealed for 15s; copied values clear after 30s. Timestamped .bak backups are created on save."
+                       FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+        </StackPanel>
+
+        <TabControl x:Name="MainTabs" Grid.Row="1">
+            <!-- General (zen.env) -->
+            <TabItem Header="General (zen.env)">
+                <Border Background="{StaticResource BgHeader}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="10">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock x:Name="ZenFileNote" Grid.Row="0" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="2,0,2,8"/>
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                            <ItemsControl x:Name="ZenItemsControl">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="5" Padding="10,7" Margin="0,0,0,6">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="230"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <TextBlock Text="{Binding Key}" FontFamily="{StaticResource MonoFontFamily}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding OverrideNote}" FontSize="10" Foreground="{StaticResource StateMaintenance}" Margin="0,2,0,0" Visibility="{Binding OverrideVisibility}"/>
+                                                </StackPanel>
+                                                <TextBox Grid.Column="1"
+                                                         Text="{Binding DisplayValue, Mode=OneWay}"
+                                                         IsReadOnly="{Binding IsMasked}"
+                                                         FontFamily="{StaticResource MonoFontFamily}"
+                                                         FontSize="12"
+                                                         VerticalAlignment="Center"
+                                                         Tag="{Binding}"
+                                                         LostFocus="EnvValueTextBox_LostFocus"/>
+                                                <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                    <Button Content="{Binding ToggleLabel}"
+                                                            Style="{StaticResource CompactButtonStyle}"
+                                                            Padding="9,4" Margin="0,0,5,0"
+                                                            Visibility="{Binding SecretVisibility}"
+                                                            Tag="{Binding}"
+                                                            Click="ToggleRevealButton_Click"/>
+                                                    <Button Content="Copy"
+                                                            Style="{StaticResource CompactButtonStyle}"
+                                                            Padding="9,4"
+                                                            Tag="{Binding}"
+                                                            Click="CopyEnvValueButton_Click"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+            </TabItem>
+
+            <!-- Security (security.env) -->
+            <TabItem Header="Security (security.env)">
+                <Border Background="{StaticResource BgHeader}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="10">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <Border Grid.Row="0" Background="#0F1D2E" BorderBrush="{StaticResource BrandAccent}" BorderThickness="3,0,0,0" CornerRadius="4" Padding="12,8" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="VAULT LOCK SUMMARY" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource BrandAccent}"/>
+                                <TextBlock x:Name="VaultSummaryText" FontSize="12.5" Foreground="{StaticResource TextPrimary}" Margin="0,3,0,0"/>
+                                <TextBlock x:Name="VaultMissingDirsText" FontSize="11" Foreground="{StaticResource StateMaintenance}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                            <ItemsControl x:Name="SecurityItemsControl">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="5" Padding="10,7" Margin="0,0,0,6">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="230"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <TextBlock Text="{Binding Key}" FontFamily="{StaticResource MonoFontFamily}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding OverrideNote}" FontSize="10" Foreground="{StaticResource StateOnline}" Margin="0,2,0,0" Visibility="{Binding OverrideVisibility}"/>
+                                                </StackPanel>
+                                                <TextBox Grid.Column="1"
+                                                         Text="{Binding DisplayValue, Mode=OneWay}"
+                                                         IsReadOnly="{Binding IsMasked}"
+                                                         FontFamily="{StaticResource MonoFontFamily}"
+                                                         FontSize="12"
+                                                         VerticalAlignment="Center"
+                                                         Tag="{Binding}"
+                                                         LostFocus="EnvValueTextBox_LostFocus"/>
+                                                <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                    <Button Content="{Binding ToggleLabel}"
+                                                            Style="{StaticResource CompactButtonStyle}"
+                                                            Padding="9,4" Margin="0,0,5,0"
+                                                            Visibility="{Binding SecretVisibility}"
+                                                            Tag="{Binding}"
+                                                            Click="ToggleRevealButton_Click"/>
+                                                    <Button Content="Copy"
+                                                            Style="{StaticResource CompactButtonStyle}"
+                                                            Padding="9,4"
+                                                            Tag="{Binding}"
+                                                            Click="CopyEnvValueButton_Click"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+            </TabItem>
+
+            <!-- Launcher (launcher.config.json) -->
+            <TabItem Header="Launcher">
+                <Border Background="{StaticResource BgHeader}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="10">
+                    <TextBox x:Name="LauncherJsonTextBox"
+                             Style="{x:Null}"
+                             Background="{StaticResource BgConsole}"
+                             Foreground="#E2E8F0"
+                             BorderBrush="{StaticResource BorderSubtle}"
+                             BorderThickness="1"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
+                             Padding="10"
+                             AcceptsReturn="True"
+                             AcceptsTab="True"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Auto"/>
+                </Border>
+            </TabItem>
+
+            <!-- Raw (locked behind warning gate) -->
+            <TabItem Header="Raw">
+                <Border Background="{StaticResource BgHeader}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="14">
+                    <Grid>
+                        <StackPanel x:Name="RawLockedPanel" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="460">
+                            <TextBlock Text="&#xE7BA;" FontFamily="{StaticResource IconFontFamily}" FontSize="36" Foreground="{StaticResource StateMaintenance}" HorizontalAlignment="Center" Margin="0,0,0,10"/>
+                            <TextBlock Text="Raw Editor Exposes Secrets" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,6"/>
+                            <TextBlock Text="Opening raw zen.env or security.env displays Discord tokens, API keys, and Vault secrets in plaintext. Only unlock when making bulk edits."
+                                       FontSize="12" Foreground="{StaticResource TextMuted}" TextAlignment="Center" TextWrapping="Wrap" Margin="0,0,0,16"/>
+                            <Button Content="Unlock Raw Editor (Exposes Secrets)"
+                                    Style="{StaticResource SolidAmberButtonStyle}"
+                                    Padding="16,9"
+                                    HorizontalAlignment="Center"
+                                    Click="UnlockRawButton_Click"/>
+                        </StackPanel>
+
+                        <Grid x:Name="RawEditorPanel" Visibility="Collapsed">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <DockPanel Grid.Row="0" Margin="0,0,0,10">
+                                <TextBlock Text="Editing file:" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,8,0"/>
+                                <ComboBox x:Name="RawFileComboBox" Width="220" SelectionChanged="RawFileComboBox_SelectionChanged">
+                                    <ComboBoxItem Content="zen.env"/>
+                                    <ComboBoxItem Content="security.env"/>
+                                </ComboBox>
+                                <TextBlock DockPanel.Dock="Right" Text="Plaintext secrets visible" FontSize="11" Foreground="{StaticResource StateMaintenance}" VerticalAlignment="Center" HorizontalAlignment="Right"/>
+                            </DockPanel>
+                            <TextBox x:Name="RawTextBox"
+                                     Grid.Row="1"
+                                     Style="{x:Null}"
+                                     Background="{StaticResource BgConsole}"
+                                     Foreground="#E2E8F0"
+                                     BorderBrush="{StaticResource BorderSubtle}"
+                                     BorderThickness="1"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="12"
+                                     Padding="10"
+                                     AcceptsReturn="True"
+                                     AcceptsTab="True"
+                                     VerticalScrollBarVisibility="Auto"
+                                     HorizontalScrollBarVisibility="Auto"/>
+                        </Grid>
+                    </Grid>
+                </Border>
+            </TabItem>
+        </TabControl>
+
+        <DockPanel Grid.Row="2" Margin="0,14,0,0">
+            <TextBlock x:Name="StatusText" Text="" FontSize="11.5" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Cancel" Style="{StaticResource SolidDarkSlateButtonStyle}" Padding="14,7" Margin="0,0,8,0" Click="CancelButton_Click"/>
+                <Button Content="Save" Style="{StaticResource SolidTealButtonStyle}" Padding="14,7" Margin="0,0,8,0" Click="SaveButton_Click"/>
+                <Button Content="Save &amp; Restart" Style="{StaticResource SolidIndigoButtonStyle}" Padding="14,7" Click="SaveAndRestartButton_Click"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>

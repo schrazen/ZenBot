@@ -1,0 +1,145 @@
+{
+  "appName": "ZenBot",
+  "subtitle": "Personal AI Discord Assistant Control Center",
+  "workspaceRoot": "../..",
+  "mode": "local",
+  "minimizeToTray": true,
+  "lastMaintenanceReason": "Upgrading systems \u0026 applying improvements",
+  "maintenancePresets": [
+    "Upgrading systems \u0026 applying improvements",
+    "Fixing an issue \u2014 back shortly",
+    "Taking a quick break \u2014 back later"
+  ],
+  "consoleExpanded": true,
+  "expandedWindowHeight": 700,
+  "fastPollMs": 2500,
+  "slowPollMs": 15000,
+  "editableConfigFiles": [
+    {
+      "id": "zen-env",
+      "name": "General (zen.env)",
+      "path": "zen.env",
+      "templatePath": ".env.example",
+      "kind": "env",
+      "description": "Discord bot token, active LLM provider, models, humor level, timezone, and optional local HTTP port.",
+      "isSecretFile": true
+    },
+    {
+      "id": "security-env",
+      "name": "Security (security.env)",
+      "path": "security.env",
+      "templatePath": "security.env.example",
+      "kind": "env",
+      "description": "Owner Discord lock, Vault folders, PC Bridge secret/URL, and Capture API tokens (overrides zen.env).",
+      "isSecretFile": true
+    },
+    {
+      "id": "launcher-config",
+      "name": "Launcher (launcher.config.json)",
+      "path": "tools/launcher/launcher.config.json",
+      "templatePath": null,
+      "kind": "json",
+      "description": "Launcher mode, tray behavior, maintenance presets, polling intervals, and tasks.",
+      "isSecretFile": false
+    }
+  ],
+  "tasks": [
+    {
+      "id": "quick-capture",
+      "name": "Quick Capture",
+      "group": "Everyday",
+      "description": "Capture a quick note or idea for ZenBot without leaving the desktop.",
+      "command": "powershell.exe",
+      "arguments": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/quick-capture.ps1"
+      ],
+      "workingDirectory": ".",
+      "requiresCaptureSetup": true,
+      "estimatedSeconds": 5,
+      "note": "Requires capture setup before first use."
+    },
+    {
+      "id": "test-llm",
+      "name": "Test LLM",
+      "group": "Diagnostics",
+      "description": "Verify that the configured LLM providers are reachable and responding correctly.",
+      "command": "npm.cmd",
+      "arguments": [
+        "run",
+        "test:llm"
+      ],
+      "workingDirectory": ".",
+      "requiresCaptureSetup": false,
+      "estimatedSeconds": 30,
+      "note": "Checks stdout/stderr for errors because test:llm may exit 0 on failure."
+    },
+    {
+      "id": "unit-tests",
+      "name": "Unit Tests",
+      "group": "Diagnostics",
+      "description": "Run the project\u0027s automated test suite.",
+      "command": "npm.cmd",
+      "arguments": [
+        "test"
+      ],
+      "workingDirectory": ".",
+      "requiresCaptureSetup": false,
+      "estimatedSeconds": 60,
+      "note": "Runs the full Node.js test suite."
+    },
+    {
+      "id": "sync-slash",
+      "name": "Sync Slash Commands",
+      "group": "Discord",
+      "description": "Register or refresh ZenBot\u0027s Discord slash commands.",
+      "command": "npm.cmd",
+      "arguments": [
+        "run",
+        "register:slash"
+      ],
+      "workingDirectory": ".",
+      "requiresCaptureSetup": false,
+      "estimatedSeconds": 15,
+      "note": "Bot startup already syncs slash commands automatically."
+    },
+    {
+      "id": "desktop-shortcut",
+      "name": "Create Desktop Shortcut",
+      "group": "Setup",
+      "description": "Create a desktop shortcut for ZenBot Control Center.",
+      "command": "powershell.exe",
+      "arguments": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/create-launcher-shortcut.ps1"
+      ],
+      "workingDirectory": ".",
+      "requiresCaptureSetup": false,
+      "estimatedSeconds": 5,
+      "note": "Run once to add ZenBot Control Center to your desktop."
+    },
+    {
+      "id": "cloud-guide",
+      "name": "Cloud Deploy Guide",
+      "group": "Setup",
+      "description": "Open the cloud deployment guide in your default Markdown viewer.",
+      "command": "cmd.exe",
+      "arguments": [
+        "/c",
+        "start",
+        "",
+        "deploy\\CLOUD_DEPLOY_GUIDE.md"
+      ],
+      "workingDirectory": ".",
+      "requiresCaptureSetup": false,
+      "estimatedSeconds": 2,
+      "note": "Opens deploy\\CLOUD_DEPLOY_GUIDE.md locally."
+    }
+  ]
+}
