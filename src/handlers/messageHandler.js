@@ -1,6 +1,8 @@
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { splitMessage } = require('../utils/chunker');
 const logger = require('../utils/logger');
+const { createTrustContext } = require('../core/trustContext');
+const { isSmallTalk } = require('../services/llm/toolDefinitions');
 
 class MessageHandler {
     constructor({ config, llmManager, memoryManager, commandHandler, channelHistory, client, ownerAvailability, studyService, workspaceService, selfUpgradeService, reminderService, webSearchService, goalService, automationService, pcBridgeServer }) {
@@ -239,7 +241,7 @@ class MessageHandler {
             return await this.commandHandler.handle(message);
         }
 
-        const userQuery = this.cleanContent(message);
+        let userQuery = this.cleanContent(message);
         const speakerName = message.member?.displayName || message.author.username;
         const isDM = !message.guild || (typeof message.channel.isDMBased === 'function' && message.channel.isDMBased());
 
@@ -290,17 +292,26 @@ class MessageHandler {
             }
         }
 
-        // 2b. Owner Self-Upgrade Approval / Rejection Gate
-        if (isOwner && this.selfUpgradeService && this.selfUpgradeService.hasPendingProposals()) {
+        // 2b. Owner Self-Upgrade Approval / Rejection Gate (DM-only, explicit IDs/phrases only)
+        if (isDM && isOwner && this.selfUpgradeService && this.selfUpgradeService.hasPendingProposals()) {
             const cleanApprove = userQuery.trim();
-            const approveMatch = cleanApprove.match(/^(?:approve|approved|yes|yep|yeah|sure|go\s+ahead|sige|apply|do\s+it|proceed)(?:\s+(all|latest|upg_[a-z0-9_]+))?[.!]*$/i);
-            const rejectMatch = cleanApprove.match(/^(?:reject|rejected|no|nope|cancel|deny|wag|discard)(?:\s+(all|latest|upg_[a-z0-9_]+))?[.!]*$/i);
+            const proposalActionMatch = cleanApprove.match(/^(approve|apply|reject|discard)\s+(upg_[a-z0-9_]+)[.!]*$/i);
+            const bulkActionMatch = cleanApprove.match(/^(approve|reject)\s+all\s+pending\s+upgrades[.!]*$/i);
 
-            if (approveMatch) {
-                return await this.commandHandler.cmdApproveUpgrade(message, approveMatch[1] || 'all');
+            if (proposalActionMatch) {
+                const verb = proposalActionMatch[1].toLowerCase();
+                const proposalId = proposalActionMatch[2];
+                if (verb === 'approve' || verb === 'apply') {
+                    return await this.commandHandler.cmdApproveUpgrade(message, proposalId);
+                }
+                return await this.commandHandler.cmdRejectUpgrade(message, proposalId);
             }
-            if (rejectMatch) {
-                return await this.commandHandler.cmdRejectUpgrade(message, rejectMatch[1] || 'all');
+            if (bulkActionMatch) {
+                const verb = bulkActionMatch[1].toLowerCase();
+                if (verb === 'approve') {
+                    return await this.commandHandler.cmdApproveUpgrade(message, 'all');
+                }
+                return await this.commandHandler.cmdRejectUpgrade(message, 'all');
             }
         }
 
@@ -445,7 +456,43 @@ class MessageHandler {
                 }
             }
         }
-        const multimodalAttachments = isOwner ? await this.extractMultimodalAttachments(message) : [];
+        let multimodalAttachments = isOwner ? await this.extractMultimodalAttachments(message) : [];
+
+        // Transcribe voice notes/audio FIRST via Groq Whisper so audio blobs are not sent to unpaid Gemini
+        let voiceTranscript = '';
+        let voiceTranscriptionFailed = false;
+        const audioAttachments = multimodalAttachments.filter(att => att?.mimeType?.startsWith('audio/'));
+        if (audioAttachments.length > 0) {
+            const groqProvider = this.llmManager?.getProvider?.('groq');
+            const hasManagerTranscribe = typeof this.llmManager?.transcribeAudio === 'function';
+            const canTranscribe = Boolean(hasManagerTranscribe || groqProvider?.isConfigured?.());
+            if (canTranscribe) {
+                const transcribe = hasManagerTranscribe
+                    ? (buffer, filename, mimeType) => this.llmManager.transcribeAudio(buffer, filename, mimeType)
+                    : (buffer, filename, mimeType) => groqProvider.transcribeAudio(buffer, filename, mimeType);
+
+                for (const att of audioAttachments) {
+                    try {
+                        const audioBuffer = Buffer.from(att.data || '', 'base64');
+                        const filename = att.name || 'voice.ogg';
+                        const result = await transcribe(audioBuffer, filename, att.mimeType || 'audio/ogg');
+                        const text = typeof result === 'string' ? result : (result?.text || '');
+                        if (text && text.trim()) {
+                            voiceTranscript += (voiceTranscript ? '\n' : '') + text.trim();
+                        } else {
+                            voiceTranscriptionFailed = true;
+                            logger.warn(`Voice transcription returned empty text for "${filename}".`);
+                        }
+                    } catch (err) {
+                        voiceTranscriptionFailed = true;
+                        logger.warn(`Voice transcription failed for "${att.name || 'audio'}": ${err.message}`);
+                    }
+                }
+
+                // Strip all audio blobs after transcription attempt so they are never forwarded to unpaid Gemini
+                multimodalAttachments = multimodalAttachments.filter(att => !att?.mimeType?.startsWith('audio/'));
+            }
+        }
 
         // 6. Natural Notes Ingestion Trigger (Mode 1: Ingestion)
         const notesTriggerRegex = /^(?:notes|study|acads|flashcards|save notes|add notes):\s*([\s\S]*)$/i;
@@ -486,6 +533,15 @@ class MessageHandler {
 
         // 8. If no text was provided (e.g. user just pinged @ZenBot or sent a voice/image attachment):
         let effectiveQuery = userQuery;
+        if (voiceTranscript) {
+            effectiveQuery = effectiveQuery.trim()
+                ? `${effectiveQuery}\n\n${voiceTranscript}`
+                : voiceTranscript;
+            userQuery = effectiveQuery;
+        } else if (voiceTranscriptionFailed && !effectiveQuery.trim() && !attachmentText && multimodalAttachments.length === 0) {
+            logger.warn('Voice note transcription failed and no text was provided.');
+            return await message.reply("🎙️ I couldn't transcribe that voice note right now. Please try again or type your message.");
+        }
         if (!effectiveQuery && !attachmentText && multimodalAttachments.length > 0) {
             const hasAudio = multimodalAttachments.some(a => a.mimeType.startsWith('audio/'));
             const hasPdf = multimodalAttachments.some(a => a.mimeType === 'application/pdf');
@@ -554,7 +610,19 @@ class MessageHandler {
             // Typing indicator fail is non-fatal
         }
 
+        // Fresh per-turn trust context for tool execution (one-way taint within this request)
+        const sensitivity = isDM ? 'private' : 'public';
+        const trustContext = createTrustContext({
+            principal: isOwner ? 'owner' : 'member',
+            origin: isDM ? 'discord_dm' : 'discord_guild',
+            isDM,
+            isOwner
+        });
+
         try {
+            // Small talk gets a plain reply: no tool schemas to inflate the request, nothing to call.
+            const isChatOnly = isOwner && isSmallTalk(effectiveQuery) && !referencedContext && multimodalAttachments.length === 0;
+
             // Retrieve live channel / server conversation history if asked or in server channel/DM
             let liveTranscriptContext = null;
             if (this.channelHistory && this.channelHistory.isHistoryInquiry(effectiveQuery)) {
@@ -568,8 +636,9 @@ class MessageHandler {
                 }
             } else if (this.channelHistory && message.channel?.isTextBased?.()) {
                 // Ambient conversational context from current channel (last 15 messages) - works for BOTH guild and DMs!
+                // Messages are not truncated, so small talk takes fewer to stay under the Groq pre-routing threshold.
                 try {
-                    const { transcript } = await this.channelHistory.fetchRecentTranscript(message.channel, 15);
+                    const { transcript } = await this.channelHistory.fetchRecentTranscript(message.channel, isChatOnly ? 5 : 15);
                     if (transcript) {
                         const loc = message.guild ? `#${message.channel.name}` : 'Direct Messages';
                         liveTranscriptContext = `[RECENT CHANNEL MESSAGES (${loc})]:\n${transcript}`;
@@ -594,6 +663,14 @@ class MessageHandler {
                 }
             }
 
+            if (isChatOnly) {
+                // The owner system prompt advertises tools; without this the model may still try to call one
+                messages.splice(-1, 0, {
+                    role: 'system',
+                    content: '[SYSTEM]: This is casual chat and no tools are available this turn. Reply in a sentence or two and do not claim to have performed any action.'
+                });
+            }
+
             // Execute LLM inference (with Agent tools for owner Lance, standard chat for server members)
             let response;
             const autonomyEnabled = this.config.autonomy?.enabled !== false;
@@ -602,7 +679,7 @@ class MessageHandler {
             // In public server channels, only enable agent tools when Lance is asking for a task/action
             // (prevents casual group-chat banter or laughter from accidentally invoking workspace/posting tools).
             const hasTaskIntentInGuild = isDM || /\b(?:file|code|src|read|write|edit|patch|fix|upgrade|search|find|check|post|send|delete|unsend|remove|react|message|channel|server|banorant|col|rodericks|remind|alarm|schedule|automate|watch|status|available|away|sleep|online|offline|maintenance|run|cmd|git|web|http|url|remember|fact|preference|project|vault|download|document|desktop|pdf|attach|upload)\b/i.test(effectiveQuery);
-            const useAgentLoop = isOwner && autonomyEnabled && hasTaskIntentInGuild && (this.workspaceService || this.reminderService);
+            const useAgentLoop = isOwner && autonomyEnabled && hasTaskIntentInGuild && !isChatOnly && (this.workspaceService || this.reminderService);
 
             // Live progress tracker message for multi-step agent operations
             let progressMsg = null;
@@ -675,6 +752,8 @@ class MessageHandler {
                 response = await this.llmManager.chatWithAgent(messages, {
                     tools: groqTools,
                     geminiTools,
+                    sensitivity,
+                    trustContext,
                     onProgress: updateLiveProgress,
                     onDelta: onStreamDelta,
                     executeTool: (name, args) => executeTool(name, args, {
@@ -694,12 +773,14 @@ class MessageHandler {
                         userId: message.author.id,
                         username: message.author.username,
                         channelId: message.channel.id,
-                        isDM
+                        isDM,
+                        sensitivity,
+                        trustContext
                     }),
                     maxSteps: 10
                 });
             } else {
-                response = await this.llmManager.chat(messages, { onDelta: onStreamDelta });
+                response = await this.llmManager.chat(messages, { onDelta: onStreamDelta, sensitivity, trustContext });
             }
 
             // Suppress redundant text notification in DM if send_file_to_owner already delivered the file + caption cleanly
@@ -849,6 +930,8 @@ class MessageHandler {
                     nextResponse = await this.llmManager.chatWithAgent(continuationMessages, {
                         tools: groqTools,
                         geminiTools,
+                        sensitivity,
+                        trustContext,
                         onProgress: updateLiveProgress,
                         executeTool: (name, args) => executeTool(name, args, {
                             config: this.config,
@@ -867,7 +950,9 @@ class MessageHandler {
                             userId: message.author.id,
                             username: message.author.username,
                             channelId: message.channel.id,
-                            isDM
+                            isDM,
+                            sensitivity,
+                            trustContext
                         }),
                         maxSteps: 8
                     });
@@ -876,7 +961,7 @@ class MessageHandler {
                         progressMsg = null;
                     }
                 } else {
-                    nextResponse = await this.llmManager.chat(continuationMessages);
+                    nextResponse = await this.llmManager.chat(continuationMessages, { sensitivity, trustContext });
                 }
 
                 if (!nextResponse || (!nextResponse.content?.trim() && (!nextResponse.executedTools || nextResponse.executedTools.length === 0))) {

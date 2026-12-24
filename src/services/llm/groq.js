@@ -15,6 +15,39 @@ class GroqProvider {
         return Boolean(this.apiKey && this.apiKey.trim().length > 10);
     }
 
+    async transcribeAudio(audioBuffer, filename = 'voice.ogg', mimeType = 'audio/ogg') {
+        if (!this.isConfigured()) {
+            throw new Error('Groq API key is not configured in environment variables.');
+        }
+
+        const model = 'whisper-large-v3-turbo';
+        const form = new FormData();
+        form.append('model', model);
+        form.append('file', new Blob([audioBuffer], { type: mimeType }), filename);
+
+        try {
+            // fetch sets the multipart Content-Type and boundary itself
+            const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${this.apiKey}` },
+                body: form,
+                signal: AbortSignal.timeout(60000)
+            });
+
+            if (!res.ok) {
+                let data = {};
+                try { data = await res.json(); } catch (e) {}
+                throw new Error(`Groq API error: ${data?.error?.message || `HTTP ${res.status}: ${res.statusText}`}`);
+            }
+
+            const data = await res.json();
+            return { text: (data.text || '').trim(), provider: 'groq', model };
+        } catch (error) {
+            logger.error(`Groq transcription error: ${error.message}`);
+            throw error;
+        }
+    }
+
     async chat(messages, options = {}) {
         if (!this.isConfigured()) {
             throw new Error('Groq API key is not configured in environment variables.');

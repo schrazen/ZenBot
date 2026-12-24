@@ -1,3 +1,4 @@
+const { randomUUID } = require('crypto');
 const { readSseJsonStream } = require('../../utils/sseStream');
 const logger = require('../../utils/logger');
 
@@ -9,6 +10,45 @@ class GeminiProvider {
         this.maxTokens = config.maxTokens || 1500;
         this.temperature = config.temperature ?? 0.7;
         this.name = 'gemini';
+        // Gemini's own call id and thought signature, keyed by our tool call id.
+        // Kept here so these fields never reach other providers on failover.
+        this.functionCallMeta = new Map();
+    }
+
+    _parseToolArgs(raw) {
+        let args = raw;
+        if (typeof raw === 'string') {
+            try { args = JSON.parse(raw); } catch (e) { return {}; }
+        }
+        return args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    }
+
+    _parseToolResult(content) {
+        if (typeof content !== 'string') return content ?? '';
+        try { return JSON.parse(content); } catch (e) { return content; }
+    }
+
+    _formatFunctionCalls(toolCalls) {
+        const metas = toolCalls.map(tc => this.functionCallMeta.get(tc.id));
+        const hasSignature = metas.some(meta => meta?.thoughtSignature);
+
+        return toolCalls.map((tc, i) => {
+            const functionCall = {
+                name: tc.function?.name || 'tool',
+                args: this._parseToolArgs(tc.function?.arguments)
+            };
+            if (metas[i]?.id) functionCall.id = metas[i].id;
+
+            const part = { functionCall };
+            if (metas[i]?.thoughtSignature) {
+                part.thoughtSignature = metas[i].thoughtSignature;
+            } else if (i === 0 && !hasSignature) {
+                // Calls made by another provider have no signature; Gemini 3 rejects
+                // the request unless this documented placeholder is sent instead.
+                part.thoughtSignature = 'skip_thought_signature_validator';
+            }
+            return part;
+        });
     }
 
     isConfigured() {
@@ -21,20 +61,29 @@ class GeminiProvider {
     _formatMessages(messages) {
         const systemParts = [];
         const contents = [];
+        // All results of one model turn must share a single user turn.
+        let responseTurn = null;
 
         for (const msg of messages) {
             if (msg.role === 'system') {
                 if (msg.content) systemParts.push({ text: msg.content });
             } else if (msg.role === 'tool') {
-                contents.push({
-                    role: 'user',
-                    parts: [{ text: `[Tool Output]: ${msg.content || '(empty)'}` }]
-                });
-            } else {
-                let text = msg.content || '';
-                if (!text && msg.tool_calls && msg.tool_calls.length > 0) {
-                    text = msg.tool_calls.map(tc => `[Called tool ${tc.function?.name}(${tc.function?.arguments || ''})]`).join('\n');
+                const functionResponse = {
+                    name: msg.name || 'tool',
+                    response: { result: this._parseToolResult(msg.content) }
+                };
+                const id = this.functionCallMeta.get(msg.tool_call_id)?.id;
+                if (id) functionResponse.id = id;
+
+                if (!responseTurn) {
+                    responseTurn = { role: 'user', parts: [] };
+                    contents.push(responseTurn);
                 }
+                responseTurn.parts.push({ functionResponse });
+            } else {
+                responseTurn = null;
+                const text = msg.content || '';
+                const toolCalls = msg.role === 'assistant' && Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
                 const parts = [];
                 if (Array.isArray(msg.attachments)) {
                     for (const att of msg.attachments) {
@@ -53,6 +102,7 @@ class GeminiProvider {
                 } else if (parts.length > 0) {
                     parts.push({ text: 'Analyze the attached file(s).' });
                 }
+                parts.push(...this._formatFunctionCalls(toolCalls));
                 if (parts.length > 0) {
                     contents.push({
                         role: msg.role === 'assistant' ? 'model' : 'user',
@@ -190,8 +240,17 @@ class GeminiProvider {
                     textPart += part.text;
                 }
                 if (part.functionCall) {
+                    const callId = part.functionCall.id || `call_${randomUUID()}`;
+                    this.functionCallMeta.set(callId, {
+                        id: part.functionCall.id,
+                        thoughtSignature: part.thoughtSignature
+                    });
+                    // Bounded: drop the oldest entry once the cache is full.
+                    if (this.functionCallMeta.size > 500) {
+                        this.functionCallMeta.delete(this.functionCallMeta.keys().next().value);
+                    }
                     toolCalls.push({
-                        id: part.functionCall.id || `call_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                        id: callId,
                         type: 'function',
                         function: {
                             name: part.functionCall.name,

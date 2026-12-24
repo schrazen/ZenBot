@@ -3,6 +3,60 @@ const path = require('path');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { writeJsonAtomicSync } = require('../utils/atomicWrite');
 const logger = require('../utils/logger');
+const { createTrustContext, TAINT_BLOCKED_TOOLS } = require('../core/trustContext');
+
+const DEFAULT_TIMEZONE = 'Asia/Manila';
+
+/**
+ * Wall-clock parts of a Date in an IANA time zone (month is 1-12).
+ * Falls back to Asia/Manila if the zone name is invalid.
+ */
+function getZonedDateParts(date, timeZone = DEFAULT_TIMEZONE) {
+    const options = {
+        hourCycle: 'h23',
+        year: 'numeric',
+        month: 'numeric',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: 'numeric',
+        second: 'numeric'
+    };
+
+    let formatter;
+    try {
+        formatter = new Intl.DateTimeFormat('en-US', { ...options, timeZone });
+    } catch (e) {
+        logger.warn(`Invalid time zone "${timeZone}", using ${DEFAULT_TIMEZONE}.`);
+        formatter = new Intl.DateTimeFormat('en-US', { ...options, timeZone: DEFAULT_TIMEZONE });
+    }
+
+    const parts = {};
+    for (const { type, value } of formatter.formatToParts(date)) {
+        if (type !== 'literal') parts[type] = Number(value);
+    }
+    return parts;
+}
+
+/**
+ * Timestamp of the first HH:MM wall-clock time in `timeZone` that is after `now`,
+ * looking no earlier than `minDayOffset` days from today in that zone.
+ */
+function getNextDailyRun(hour, minute, timeZone, now = Date.now(), minDayOffset = 0) {
+    const offsetAt = (ts) => {
+        const p = getZonedDateParts(new Date(ts), timeZone);
+        return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(ts / 1000) * 1000;
+    };
+    const today = getZonedDateParts(new Date(now), timeZone);
+
+    let target;
+    for (let dayOffset = minDayOffset; dayOffset <= minDayOffset + 2; dayOffset++) {
+        const wall = Date.UTC(today.year, today.month - 1, today.day + dayOffset, hour, minute);
+        // Second offset lookup corrects for a DST change between the guess and the target
+        target = wall - offsetAt(wall - offsetAt(wall));
+        if (target > now) break;
+    }
+    return target;
+}
 
 class AutomationService {
     constructor({ config, llmManager, webSearchService, workspaceService, memoryManager, selfUpgradeService, channelHistory, reminderService, ownerAvailability, client, storagePath }) {
@@ -173,20 +227,15 @@ class AutomationService {
             if (meridian === 'pm' && hour < 12) hour += 12;
             if (meridian === 'am' && hour === 12) hour = 0;
 
-            const target = new Date();
-            target.setHours(hour, minute, 0, 0);
-
-            // If time already passed today, schedule for tomorrow
-            if (target.getTime() <= now) {
-                target.setDate(target.getDate() + 1);
-            }
+            // Today in the owner's zone, or tomorrow if that time already passed
+            const nextRun = getNextDailyRun(hour, minute, this.config?.ownerTimezone || DEFAULT_TIMEZONE, now);
 
             const timeStr = `${hour % 12 || 12}:${minute.toString().padStart(2, '0')} ${hour >= 12 ? 'PM' : 'AM'}`;
             return {
                 type: 'daily',
                 hour,
                 minute,
-                nextRun: target.getTime(),
+                nextRun,
                 formatted: `Daily at ${timeStr}`
             };
         }
@@ -322,10 +371,13 @@ class AutomationService {
                 if (auto.scheduleMeta.type === 'interval') {
                     auto.scheduleMeta.nextRun = Date.now() + auto.scheduleMeta.intervalMs;
                 } else if (auto.scheduleMeta.type === 'daily') {
-                    const next = new Date();
-                    next.setDate(next.getDate() + 1);
-                    next.setHours(auto.scheduleMeta.hour, auto.scheduleMeta.minute, 0, 0);
-                    auto.scheduleMeta.nextRun = next.getTime();
+                    auto.scheduleMeta.nextRun = getNextDailyRun(
+                        auto.scheduleMeta.hour,
+                        auto.scheduleMeta.minute,
+                        this.config?.ownerTimezone || DEFAULT_TIMEZONE,
+                        Date.now(),
+                        1
+                    );
                 }
 
                 this.save();
@@ -481,7 +533,7 @@ class AutomationService {
     }
 
     async _runAgentTask(auto) {
-        const { getToolsForQuery, executeTool } = require('./llm/toolDefinitions');
+        const { inferToolNamesForQuery, getGroqTools, getGeminiTools, executeTool } = require('./llm/toolDefinitions');
         auto.state = auto.state || { channelCursors: {}, lastAlertValue: null, lastAlertAt: null };
         if (!auto.state.channelCursors) auto.state.channelCursors = {};
         const channelCheckStats = { checkedChannels: 0, totalNewMessages: 0, hadBaselineCursor: false };
@@ -520,19 +572,30 @@ class AutomationService {
             }
         }
 
-        const { groqTools, geminiTools } = getToolsForQuery(auto.prompt, ['discord', 'web']);
+        // Unattended runs read untrusted content, so they start tainted and are never offered blocked tools
+        const trustContext = createTrustContext({
+            principal: 'automation',
+            origin: 'automation',
+            isDM: false,
+            isOwner: false,
+            tainted: true,
+            taintReason: 'background automation run'
+        });
+        const toolNames = inferToolNamesForQuery(auto.prompt, { extraCategories: ['discord', 'web'], isDM: false, isOwner: false })
+            .filter(name => !TAINT_BLOCKED_TOOLS.has(name) && name !== 'unlock_tools');
+        const groqTools = getGroqTools(toolNames);
+        const geminiTools = getGeminiTools(toolNames);
 
         const res = await this.llmManager.chatWithAgent([
             {
                 role: 'system',
                 content: (
                     'You are ZenBot acting as Lance\'s autonomous background Hermes Agent.\n' +
-                    'You HAVE live tools (`fetch_web_page`, `web_search`, `read_discord_channel`, `read_file`, `search_files`, `run_command`, `propose_self_upgrade`). Use them directly to perform the scheduled task.\n' +
+                    'You HAVE live tools (`fetch_web_page`, `web_search`, `read_discord_channel`). Use them directly to perform the scheduled task.\n' +
                     `[OWNER LIVE AVAILABILITY]: ${avail.state} (${avail.reason || 'auto-detected'})\n` +
                     `[PREVIOUS RUN CONTEXT]: Last Run Status: ${auto.lastStatus || 'never'} | Last Result: "${auto.lastResult || 'none'}". Only alert if there is NEW activity or a NEW condition since the last run.\n` +
                     (prefContext ? `${prefContext}\n` : '') +
-                    '- If this task is a conditional check (e.g. "notify me IF rain is forecasted" or "ping me IF someone messages in Banorant") and there are NO new messages from others, Lance is already AVAILABLE/active in the channel, or the condition is NOT met right now, start your final response with `[NO_ALERT]` so Lance is not spammed.\n' +
-                    '- If you encounter a bug or missing capability in your own source code (`src/`) that prevents you from doing what Lance asked, inspect the relevant file with `read_file` and call `propose_self_upgrade` so Lance can approve the fix.'
+                    '- If this task is a conditional check (e.g. "notify me IF rain is forecasted" or "ping me IF someone messages in Banorant") and there are NO new messages from others, Lance is already AVAILABLE/active in the channel, or the condition is NOT met right now, start your final response with `[NO_ALERT]` so Lance is not spammed.'
                 )
             },
             {
@@ -557,8 +620,12 @@ class AutomationService {
                 channelCheckStats,
                 userId: auto.userId,
                 channelId: auto.channelId,
-                isDM: true
+                isDM: false,
+                trustContext
             }),
+            isDM: false,
+            trustContext,
+            sensitivity: 'private',
             maxSteps: 4,
             temperature: 0.2
         });
@@ -640,4 +707,5 @@ class AutomationService {
 }
 
 module.exports = AutomationService;
+module.exports.getZonedDateParts = getZonedDateParts;
 

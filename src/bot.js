@@ -16,9 +16,17 @@ const AutomationService = require('./services/automationService');
 const MessageQueueService = require('./services/messageQueueService');
 const SelfUpgradeService = require('./services/selfUpgradeService');
 const { PcBridgeServer } = require('./services/pcBridgeServer');
+const DailyStore = require('./core/dailyStore');
+const NotifyService = require('./core/notifyService');
+const UnansweredService = require('./services/unansweredService');
+const DailyBriefService = require('./services/dailyBriefService');
 const { registerSlashCommands } = require('./handlers/slashCommands');
 const lifecycle = require('./utils/lifecycle');
+const { startLocalControl, PIPE_NAMES } = require('./utils/localControl');
 const logger = require('./utils/logger');
+const { writeJsonAtomicSync } = require('./utils/atomicWrite');
+const fs = require('fs');
+const path = require('path');
 
 class ZenBot {
     constructor() {
@@ -97,10 +105,36 @@ class ZenBot {
         });
         this.goalService.automationService = this.automationService;
         this.messageQueueService = new MessageQueueService(1800);
+        this.dailyStore = new DailyStore(this.config.paths.data);
+        this.dailyStore.seedDefaultRoutinesIfEmpty();
+        this.notifyService = new NotifyService({
+            config: this.config,
+            client: this.client,
+            dailyStore: this.dailyStore
+        });
+        this.unansweredService = new UnansweredService({
+            config: this.config,
+            dailyStore: this.dailyStore,
+            notifyService: this.notifyService,
+            ownerAvailability: this.ownerAvailability,
+            client: this.client
+        });
+        this.dailyBriefService = new DailyBriefService({
+            config: this.config,
+            dailyStore: this.dailyStore,
+            notifyService: this.notifyService,
+            reminderService: this.reminderService,
+            ownerAvailability: this.ownerAvailability,
+            client: this.client
+        });
         this.pcBridgeServer = new PcBridgeServer({
             config: this.config,
-            ownerAvailability: this.ownerAvailability
+            ownerAvailability: this.ownerAvailability,
+            onCapture: (deviceName, payload) => this._handleCapture(deviceName, payload),
+            getHealthMeta: () => this._getDiscordHealth()
         });
+        this.localControl = null;
+        this.deadmanTimer = null;
         this.gatewayWatchdog = null;
         this._unhealthyTicks = 0;
 
@@ -119,6 +153,10 @@ class ZenBot {
             goalService: this.goalService,
             automationService: this.automationService,
             pcBridgeServer: this.pcBridgeServer,
+            dailyStore: this.dailyStore,
+            notifyService: this.notifyService,
+            unansweredService: this.unansweredService,
+            dailyBriefService: this.dailyBriefService,
             client: this.client
         });
 
@@ -137,6 +175,10 @@ class ZenBot {
             goalService: this.goalService,
             automationService: this.automationService,
             pcBridgeServer: this.pcBridgeServer,
+            dailyStore: this.dailyStore,
+            notifyService: this.notifyService,
+            unansweredService: this.unansweredService,
+            dailyBriefService: this.dailyBriefService,
             client: this.client
         });
 
@@ -168,6 +210,10 @@ class ZenBot {
             }
             this.ownerAvailability.syncRecentActivityFromGuilds(this.client).catch(() => {});
             this._startGatewayWatchdog();
+            this._clearStaleMaintenanceState();
+            this.unansweredService.start();
+            this.dailyBriefService.start();
+            this._startDeadmanHeartbeat();
 
             if (!this.botProfileService.getProfile().bio) {
                 this.botProfileService.fetchBio(this.config.discord.token).catch(() => {});
@@ -207,6 +253,8 @@ class ZenBot {
             try {
                 if (message.author?.bot) return;
                 this.automationService?.recordWatchedGuildEvent?.(message);
+                // Zero-LLM VIP unanswered tracking; must see every message before queue debouncing
+                this.unansweredService.onDiscordMessage(message).catch(() => {});
                 this.messageQueueService.enqueue(message, async (finalMsg) => {
                     await this.messageHandler.handle(finalMsg);
                 });
@@ -298,10 +346,141 @@ class ZenBot {
         if (typeof this.gatewayWatchdog.unref === 'function') this.gatewayWatchdog.unref();
     }
 
+    /** Inbox-only ingestion for PC Bridge quick-capture requests. */
+    _handleCapture(deviceName, payload) {
+        if (payload.type === 'unanswered') {
+            const rec = this.unansweredService.recordExternalUnanswered({
+                app: payload.app || 'messenger',
+                sender: payload.sender,
+                snippet: payload.text
+            });
+            if (!rec?.id) throw new Error('Failed to record unanswered message.');
+            return { id: rec.id };
+        }
+        if (payload.type === 'commitment') {
+            const rec = this.dailyStore.addCommitment({
+                what: payload.text,
+                dueAt: payload.due ? Date.parse(payload.due) || null : null,
+                source: deviceName || 'capture',
+                origin: 'capture_api',
+                sensitivity: 'private',
+                tainted: false
+            });
+            if (!rec?.id) throw new Error('Failed to save commitment.');
+            return { id: rec.id };
+        }
+        if (payload.type === 'routine_done') {
+            const rec = this.dailyStore.completeRoutine(payload.routineId);
+            if (!rec) throw new Error(`Routine "${payload.routineId}" not found.`);
+            return { id: rec.id || payload.routineId };
+        }
+        throw new Error(`Unsupported capture type "${payload.type}".`);
+    }
+
+    /**
+     * Marks maintenance_state.json inactive when the standalone responder that wrote it is gone.
+     * In-process maintenance mode (config.runtime) is not stored in this file and is unaffected.
+     */
+    _clearStaleMaintenanceState() {
+        const statePath = path.join(this.config.paths.data, 'maintenance_state.json');
+        try {
+            if (!fs.existsSync(statePath)) return;
+            const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+            if (parsed?.active !== true || !parsed.pid || parsed.pid === process.pid) return;
+
+            try {
+                process.kill(parsed.pid, 0); // Signal 0 only checks existence
+                logger.warn(`Maintenance state left as-is: PID ${parsed.pid} is still running.`);
+                return;
+            } catch (err) {
+                if (err.code !== 'ESRCH') {
+                    logger.warn(`Maintenance state left as-is: could not check PID ${parsed.pid} (${err.code}).`);
+                    return;
+                }
+            }
+
+            writeJsonAtomicSync(statePath, { active: false, pid: null, reason: null, endedAt: Date.now() });
+            logger.info(`Cleared stale maintenance_state.json: responder PID ${parsed.pid} is no longer running (reason was "${parsed.reason}").`);
+        } catch (err) {
+            logger.warn(`Could not check maintenance_state.json: ${err.message}`);
+        }
+    }
+
+    /** Optional external Dead-Man's Switch ping. The URL is never logged since it may embed a token. */
+    _startDeadmanHeartbeat() {
+        const url = this.config.monitoring?.deadmanPingUrl;
+        if (!url) return;
+        if (this.deadmanTimer) clearInterval(this.deadmanTimer);
+
+        const ping = async () => {
+            try {
+                const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+                await res.body?.cancel();
+                if (!res.ok) logger.warn(`Dead-man's switch ping failed: HTTP ${res.status}`);
+            } catch (err) {
+                logger.warn(`Dead-man's switch ping failed: ${err.cause?.code || err.name}`);
+            }
+        };
+
+        ping();
+        this.deadmanTimer = setInterval(ping, this.config.monitoring.deadmanIntervalMs || 300000);
+        this.deadmanTimer.unref();
+    }
+
+    _getDiscordHealth() {
+        return {
+            discordReady: this.client?.ws?.status === 0 && Boolean(this.client?.user),
+            discordTag: this.client?.user?.tag || null,
+            wsStatus: this.client?.ws?.status ?? null
+        };
+    }
+
+    /** Status payload for the local control pipe (desktop launcher / ctl). */
+    _getControlStatus() {
+        const runtime = this.config.runtime;
+        const provider = this.llmManager?.getActiveProviderName?.()
+            || this.llmManager?.currentProviderName
+            || this.config.llm.defaultProvider;
+        return {
+            mode: runtime.maintenanceMode ? 'maintenance' : (runtime.standbyMode ? 'standby' : 'online'),
+            ...this._getDiscordHealth(),
+            provider,
+            model: this.config.llm[provider]?.model || '',
+            maintenanceReason: runtime.maintenanceReason || null,
+            healthPort: this.pcBridgeServer?.port || 0,
+            bridgeEnabled: Boolean(this.pcBridgeServer?.isEnabled?.()),
+            bridgeConnected: Boolean(this.pcBridgeServer?.isConnected?.())
+        };
+    }
+
+    _wakeFromStandby() {
+        this.config.runtime.standbyMode = false;
+        this.config.runtime.standbyReason = null;
+        this.config.runtime.standbySince = null;
+        try {
+            this.botProfileService?.applyPresence?.(this.client);
+        } catch (err) {
+            logger.warn(`Could not refresh presence after wake: ${err.message}`);
+        }
+        logger.info('ZenBot woken from standby via local control.');
+    }
+
     async start() {
         if (!this.config.discord.token) {
             throw new Error('DISCORD_TOKEN is missing in environment / zen.env!');
         }
+
+        // Claimed first so a duplicate instance fails before binding ports or logging in
+        this.localControl = await startLocalControl({
+            pipeName: PIPE_NAMES.BOT,
+            role: 'bot',
+            getStatus: () => this._getControlStatus(),
+            onStop: () => this.stop().catch((err) => {
+                logger.error(`Shutdown via local control failed: ${err.message}`);
+                process.exit(1);
+            }),
+            onWake: () => this._wakeFromStandby()
+        });
 
         if (this.pcBridgeServer && (this.config.deployment?.healthPort > 0 || this.config.deployment?.isCloud)) {
             await this.pcBridgeServer.start().catch((err) => {
@@ -314,6 +493,9 @@ class ZenBot {
     }
 
     async stop() {
+        // The control pipe, signals and commands can all request a stop
+        if (this._stopping) return;
+        this._stopping = true;
         logger.info('Shutting down ZenBot gracefully...');
         if (this.gatewayWatchdog) {
             clearInterval(this.gatewayWatchdog);
@@ -328,10 +510,21 @@ class ZenBot {
         if (this.automationService) {
             this.automationService.stop();
         }
+        this.unansweredService?.stop();
+        this.dailyBriefService?.stop();
+        if (this.deadmanTimer) {
+            clearInterval(this.deadmanTimer);
+            this.deadmanTimer = null;
+        }
         if (this.pcBridgeServer) {
             await this.pcBridgeServer.stop().catch(() => {});
         }
+        // Closed after the bridge so no capture request can write to a closed store
+        this.dailyStore?.close();
         this.client.destroy();
+        // Released last so a replacement instance cannot start while this one is still closing
+        await this.localControl?.close?.().catch(() => {});
+        this.localControl = null;
         process.exit(0);
     }
 }

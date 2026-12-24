@@ -33,3 +33,7 @@ hermes/
 Thumbs.db
 .DS_Store
 data/bot_profile.json
+
+# Desktop launcher build output
+tools/launcher/bin/
+tools/launcher/obj/

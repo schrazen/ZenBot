@@ -115,7 +115,36 @@ const resolvedVaultPaths = (() => {
     return dirList.map(d => (path.isAbsolute(d) ? d : path.join(os.homedir(), d)));
 })();
 
+const resolvedCaptureTokens = (() => {
+    const raw = (process.env.CAPTURE_API_TOKENS || process.env.CAPTURE_API_TOKEN || '').trim();
+    if (!raw) return [];
+    const MIN_TOKEN_LENGTH = 24;
+    const fallbackDevice = 'default';
+    const tokens = [];
+    for (const entry of raw.split(/[,;\r\n]+/)) {
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        const colonIdx = trimmed.indexOf(':');
+        let device = fallbackDevice;
+        let token = trimmed;
+        if (colonIdx > 0) {
+            const candidateDevice = trimmed.slice(0, colonIdx).trim();
+            const candidateToken = trimmed.slice(colonIdx + 1).trim();
+            if (candidateDevice && candidateToken.length >= MIN_TOKEN_LENGTH) {
+                device = candidateDevice;
+                token = candidateToken;
+            }
+        }
+        if (token.length < MIN_TOKEN_LENGTH) continue;
+        tokens.push({ device, token });
+    }
+    return tokens;
+})();
+
 const config = {
+    // Owner timezone (default PHT / Asia/Manila)
+    ownerTimezone: process.env.OWNER_TIMEZONE || 'Asia/Manila',
+
     // High-Security Owner & Personal Vault Identity Verification
     security: {
         ownerId: vaultOwnerId,
@@ -190,7 +219,30 @@ const config = {
             model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
             fallbackModel: 'gemini-3.8-flash',
             maxTokens: parseInt(process.env.GEMINI_MAX_TOKENS || '1500', 10),
-            temperature: parseFloat(process.env.GEMINI_TEMPERATURE || '0.7')
+            temperature: parseFloat(process.env.GEMINI_TEMPERATURE || '0.7'),
+            paidBilling: process.env.GEMINI_PAID_BILLING === 'true'
+        },
+        cerebras: {
+            apiKey: process.env.CEREBRAS_API_KEY || '',
+            model: process.env.CEREBRAS_MODEL || 'llama-3.3-70b',
+            fallbackModel: 'llama-3.1-8b',
+            maxTokens: parseInt(process.env.CEREBRAS_MAX_TOKENS || '1500', 10),
+            temperature: parseFloat(process.env.CEREBRAS_TEMPERATURE || '0.7')
+        },
+        cloudflare: {
+            accountId: process.env.CLOUDFLARE_ACCOUNT_ID || '',
+            apiToken: process.env.CLOUDFLARE_API_TOKEN || '',
+            model: process.env.CLOUDFLARE_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+            fallbackModel: '@cf/meta/llama-3.1-8b-instruct-fast',
+            maxTokens: parseInt(process.env.CLOUDFLARE_MAX_TOKENS || '1500', 10),
+            temperature: parseFloat(process.env.CLOUDFLARE_TEMPERATURE || '0.7')
+        },
+        openrouter: {
+            apiKey: process.env.OPENROUTER_API_KEY || '',
+            model: process.env.OPENROUTER_MODEL || 'openrouter/free',
+            fallbackModel: 'nvidia/nemotron-3.5-lightning:free',
+            maxTokens: parseInt(process.env.OPENROUTER_MAX_TOKENS || '1500', 10),
+            temperature: parseFloat(process.env.OPENROUTER_TEMPERATURE || '0.7')
         },
         hermes: {
             url: process.env.HERMES_URL || process.env.LOCAL_LLM_URL || 'http://localhost:11434/v1',
@@ -200,6 +252,20 @@ const config = {
             maxTokens: 1500,
             temperature: 0.7
         }
+    },
+
+    // Monitoring & Dead-Man's Switch
+    monitoring: {
+        deadmanPingUrl: (process.env.DEADMAN_PING_URL || process.env.DEADMAN_PING || '').trim(),
+        deadmanIntervalMs: (() => {
+            const parsed = parseInt(process.env.DEADMAN_INTERVAL_MS || '300000', 10);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : 300000;
+        })()
+    },
+
+    // PC Bridge Inbox Capture Authentication
+    capture: {
+        tokens: resolvedCaptureTokens
     },
 
     // Storage Paths

@@ -19,9 +19,35 @@ process.on('uncaughtException', (err) => {
     setTimeout(() => process.exit(1), 500).unref();
 });
 
-// Handle graceful termination
-process.on('SIGINT', () => bot.stop());
-process.on('SIGTERM', () => bot.stop());
+// Handle graceful termination with lifecycle logging
+let shutdownRequested = false;
+const handleShutdownSignal = (signal) => {
+    if (shutdownRequested) {
+        logger.warn(`Lifecycle: received duplicate ${signal}; shutdown already in progress.`);
+        return;
+    }
+    shutdownRequested = true;
+    logger.bot(`Lifecycle: received ${signal}; stopping ZenBot gracefully...`);
+    try {
+        const result = bot.stop();
+        if (result && typeof result.catch === 'function') {
+            result.catch((err) => logger.error(`Lifecycle: error during ${signal} shutdown: ${err?.stack || err?.message || err}`));
+        }
+    } catch (err) {
+        logger.error(`Lifecycle: error during ${signal} shutdown: ${err?.stack || err?.message || err}`);
+    }
+};
+
+process.on('SIGINT', () => handleShutdownSignal('SIGINT'));
+process.on('SIGTERM', () => handleShutdownSignal('SIGTERM'));
+
+process.on('beforeExit', (code) => {
+    logger.warn(`Lifecycle: beforeExit (code=${code}) — event loop drained.`);
+});
+
+process.on('exit', (code) => {
+    logger.bot(`Lifecycle: exit (code=${code}).`);
+});
 
 bot.start().catch((err) => {
     logger.error('Failed to start ZenBot:', err.message);

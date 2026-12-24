@@ -12,6 +12,7 @@ Environment=NODE_ENV=production
 Environment=DEPLOYMENT_MODE=cloud
 Environment=HEALTH_HOST=127.0.0.1
 Environment=HEALTH_PORT=3000
+Environment=TZ=Asia/Manila
 EnvironmentFile=-/opt/zenbot/zen.env
 EnvironmentFile=-/opt/zenbot/security.env
 ExecStart=/usr/bin/node /opt/zenbot/index.js

@@ -2,7 +2,14 @@ const fs = require('fs');
 const path = require('path');
 const { EmbedBuilder } = require('discord.js');
 const logger = require('../utils/logger');
-const { getGroqTools, executeTool } = require('./llm/toolDefinitions');
+const { getToolsForQuery, executeTool } = require('./llm/toolDefinitions');
+const { createTrustContext } = require('../core/trustContext');
+
+// Step wording or planned tools that mean something must actually be done, not just answered
+const ACTION_STEP_PATTERN = /\b(?:read|inspect|search|fetch|find|check|list|open|write|create|edit|modify|update|fix|patch|add|remove|delete|run|execute|test|verify|install|post|send|schedule|remind)\b/i;
+const ACTION_TOOLS = new Set([
+    'web_search', 'fetch_web_page', 'read_file', 'write_file', 'edit_file', 'search_files', 'run_command'
+]);
 
 class GoalService {
     constructor({ config, llmManager, workspaceService, webSearchService, reminderService, selfUpgradeService, channelHistory, automationService, ownerAvailability, memoryManager, client }) {
@@ -225,8 +232,6 @@ class GoalService {
         const goal = this.activeGoal;
         if (!goal || goal.status !== 'executing') return;
 
-        const groqTools = getGroqTools();
-
         while (goal.currentStepIndex < goal.plan.length && goal.status === 'executing') {
             const step = goal.plan[goal.currentStepIndex];
             step.status = 'in_progress';
@@ -251,9 +256,16 @@ class GoalService {
                 }
             ];
 
+            const { groqTools, geminiTools } = getToolsForQuery(`${step.title} ${step.instruction}`, { isDM: true, isOwner: true });
+            // Fresh per attempt, so web content read in one step does not taint the next
+            const trustContext = createTrustContext({ principal: 'goal', origin: 'goal', isDM: true, isOwner: true });
+
             try {
                 const result = await this.llmManager.chatWithAgent(stepMessages, {
                     tools: groqTools,
+                    geminiTools,
+                    sensitivity: 'private',
+                    trustContext,
                     executeTool: (name, args) => executeTool(name, args, {
                         config: this.config,
                         workspaceService: this.workspaceService,
@@ -267,14 +279,29 @@ class GoalService {
                         client: this.client,
                         userId: goal.userId,
                         channelId: goal.channelId,
-                        isDM: true
+                        isDM: true,
+                        trustContext
                     }),
                     maxSteps: 4
                 });
 
-                step.status = 'completed';
+                const outcome = this._assessStepResult(step, result);
                 step.output = result.content ? result.content.slice(0, 300) : 'Done';
-                goal.logs.push(`Step ${step.stepNumber} [${step.title}]: Completed successfully.`);
+
+                // Not retried: tools that already ran may have had side effects
+                if (outcome.status === 'failed') {
+                    step.status = 'failed';
+                    step.output = `Error: ${outcome.note}`;
+                    goal.status = 'failed';
+                    goal.error = `Step ${step.stepNumber} failed: ${outcome.note}`;
+                    goal.logs.push(`Step ${step.stepNumber} [${step.title}]: Failed (${outcome.note}).`);
+                    break;
+                }
+
+                step.status = 'completed';
+                step.verified = !outcome.note;
+                if (outcome.note) step.note = outcome.note;
+                goal.logs.push(`Step ${step.stepNumber} [${step.title}]: ${outcome.note ? `Completed, unverified (${outcome.note}).` : 'Completed successfully.'}`);
                 goal.currentStepIndex++;
             } catch (stepErr) {
                 logger.error(`Step ${step.stepNumber} encountered error: ${stepErr.message}`);
@@ -296,6 +323,10 @@ class GoalService {
             await this._syncProgressMessage();
         }
 
+        if (goal.status === 'failed') {
+            await this._syncProgressMessage();
+        }
+
         if (goal.status === 'executing' && goal.currentStepIndex >= goal.plan.length) {
             goal.status = 'completed';
             goal.completedAt = Date.now();
@@ -311,11 +342,38 @@ class GoalService {
                 try {
                     const channel = await this.client.channels.fetch(goal.channelId);
                     if (channel && channel.isTextBased()) {
-                        await channel.send(`🎉 <@${goal.userId}> **Goal Accomplished!**\n> "${goal.prompt}"\nAll **${goal.plan.length}** steps executed and verified.`);
+                        const unverified = goal.plan.filter(s => s.verified === false).length;
+                        const summary = unverified > 0
+                            ? `All **${goal.plan.length}** steps ran, but **${unverified}** could not be verified. Check \`!goal status\`.`
+                            : `All **${goal.plan.length}** steps executed and verified.`;
+                        await channel.send(`${unverified > 0 ? '⚠️' : '🎉'} <@${goal.userId}> **Goal ${unverified > 0 ? 'Finished' : 'Accomplished'}!**\n> "${goal.prompt}"\n${summary}`);
                     }
                 } catch (e) {}
             }
         }
+    }
+
+    /**
+     * Judges a step by what its tools did, not by what the model claims.
+     */
+    _assessStepResult(step, result) {
+        const executed = (result?.executedTools || []).filter(t => t.name !== 'unlock_tools');
+
+        if (executed.length === 0) {
+            const needsAction = ACTION_TOOLS.has(step.tool) || ACTION_STEP_PATTERN.test(`${step.title} ${step.instruction}`);
+            return { status: 'completed', note: needsAction ? 'no tools were executed' : null };
+        }
+
+        const errors = executed.filter(t => t.result?.error);
+        if (errors.length === executed.length) {
+            return { status: 'failed', note: `all tool calls returned errors: ${String(errors[errors.length - 1].result.error).slice(0, 200)}` };
+        }
+
+        if (executed.some(t => t.result?.status === 'pending_owner_approval')) {
+            return { status: 'completed', note: 'a change is staged and awaiting owner approval' };
+        }
+
+        return { status: 'completed', note: null };
     }
 
     /**

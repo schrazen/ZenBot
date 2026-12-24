@@ -1,17 +1,58 @@
 const GroqProvider = require('./groq');
 const GeminiProvider = require('./gemini');
 const HermesProvider = require('./hermes');
+const CerebrasProvider = require('./cerebras');
+const CloudflareProvider = require('./cloudflare');
+const OpenRouterProvider = require('./openrouter');
+const { filterProvidersForSensitivity } = require('../../core/modelPolicy');
 const logger = require('../../utils/logger');
+
+// Loop guards for one agent turn. Reads may repeat once the workspace has changed.
+const REPEATABLE_TOOLS = new Set([
+    'read_file', 'list_directory', 'search_files', 'find_files', 'search_memory', 'read_discord_channel',
+    'web_search', 'fetch_web_page', 'list_reminders', 'list_automations', 'get_daily_brief', 'run_command'
+]);
+const TOOL_CALL_CAPS = { set_owner_availability: 2, set_persona_mode: 1, remember_fact: 3, save_preference: 2 };
+const MAX_STALLED_STEPS = 3;
+
+function parseToolArgs(rawArgs) {
+    try {
+        const args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs;
+        return args && typeof args === 'object' ? args : {};
+    } catch (e) {
+        return { unparsed: rawArgs };
+    }
+}
+
+/** Identity of a call, ignoring key order and number-vs-string differences. */
+function toolCallKey(name, args) {
+    const pairs = Object.keys(args).sort()
+        .map(k => [k, args[k] && typeof args[k] === 'object' ? JSON.stringify(args[k]) : String(args[k]).trim()]);
+    return `${name}:${JSON.stringify(pairs)}`;
+}
+
+function isRepeatableCall(name, args) {
+    return REPEATABLE_TOOLS.has(name) || /^(?:list|status)$/i.test(args.action || '');
+}
+
+/** Whether a successful call can make an earlier read stale. Chat-state tools and unlocks cannot. */
+function refreshesReads(name, args) {
+    return name === 'run_command' ||
+        !(isRepeatableCall(name, args) || name in TOOL_CALL_CAPS || name === 'unlock_tools');
+}
 
 class LLMManager {
     constructor(config) {
         this.config = config;
         this.providers = new Map();
 
-        // Initialize providers
+        // Initialize providers (cloud private backups before local Hermes; Gemini last)
         this.providers.set('groq', new GroqProvider(config.llm.groq));
-        this.providers.set('gemini', new GeminiProvider(config.llm.gemini));
+        this.providers.set('cloudflare', new CloudflareProvider(config.llm.cloudflare || {}));
+        this.providers.set('cerebras', new CerebrasProvider(config.llm.cerebras || {}));
+        this.providers.set('openrouter', new OpenRouterProvider(config.llm.openrouter || {}));
         this.providers.set('hermes', new HermesProvider(config.llm.hermes || {}));
+        this.providers.set('gemini', new GeminiProvider(config.llm.gemini));
 
         // Determine default provider
         let preferred = config.llm.defaultProvider;
@@ -31,6 +72,10 @@ class LLMManager {
         logger.info(`LLMManager initialized. Active provider: ${this.currentProviderName}`);
     }
 
+    _isConnectionOrUnreachableError(err) {
+        return /(?:cannot connect|econnrefused|fetch failed|enotfound|etimedout)/i.test(err?.message || '');
+    }
+
     /**
      * Tracks rolling 60-second Groq token usage to avoid hitting 8,000 TPM limits.
      */
@@ -46,10 +91,12 @@ class LLMManager {
 
     _recordGroqTokens(tokens) {
         const count = Math.max(0, Number(tokens) || 0);
-        if (count <= 0) return;
+        if (count <= 0) return null;
         const now = Date.now();
         this._pruneGroqTokens(now);
-        this.groqRecentTokens.push({ ts: now, tokens: count });
+        const entry = { ts: now, tokens: count };
+        this.groqRecentTokens.push(entry);
+        return entry;
     }
 
     /**
@@ -211,89 +258,173 @@ class LLMManager {
     }
 
     /**
-     * Executes a chat completion with proactive token/cooldown routing and automatic failover.
+     * Transcribes an audio buffer via Groq Whisper when Groq is configured.
+     */
+    async transcribeAudio(audioBuffer, filename = 'voice.ogg', mimeType = 'audio/ogg') {
+        const groq = this.providers.get('groq');
+        if (!groq?.isConfigured()) {
+            throw new Error('Groq API key is not configured in environment variables; audio transcription requires Groq Whisper.');
+        }
+        return await groq.transcribeAudio(audioBuffer, filename, mimeType);
+    }
+
+    /**
+     * Executes a chat completion with sensitivity-aware routing, proactive token/cooldown
+     * routing, and automatic failover restricted to privacy-eligible providers.
      */
     async chat(messages, options = {}) {
-        const primaryProvider = this.getCurrentProvider();
-        if (!primaryProvider || !primaryProvider.isConfigured()) {
-            // Check if any other provider is configured
-            let fallbackName = null;
-            for (const [name, p] of this.providers.entries()) {
-                if (p.isConfigured()) {
-                    fallbackName = name;
-                    break;
-                }
-            }
+        const sensitivity = options.sensitivity || 'private';
+        const eligible = filterProvidersForSensitivity(
+            Array.from(this.providers.values()),
+            sensitivity,
+            this.config
+        );
 
-            if (!fallbackName) {
-                throw new Error('No AI provider is configured. Please provide GROQ_API_KEY or GEMINI_API_KEY in zen.env.');
-            }
-
-            this.currentProviderName = fallbackName;
+        if (eligible.length === 0) {
+            throw new Error(
+                `No privacy-eligible AI provider is configured for ${sensitivity} data. ` +
+                'Refusing to send private data to unpaid Gemini; configure a private-capable provider ' +
+                '(Groq, Cerebras, Cloudflare Workers AI, Hermes, OpenRouter) or enable paid Gemini billing.'
+            );
         }
 
-        const active = this.getCurrentProvider();
+        const configuredEligible = eligible.filter(p => p.isConfigured());
+        if (configuredEligible.length === 0) {
+            const names = eligible.map(p => p.name).join(', ');
+            throw new Error(
+                `No configured privacy-eligible AI provider is available for ${sensitivity} data ` +
+                `(eligible: ${names}). Refusing to send private data to unpaid Gemini.`
+            );
+        }
+
+        // Pick the current provider when it is eligible and configured; otherwise first eligible configured provider.
+        const current = this.providers.get(this.currentProviderName);
+        const activeProvider = (
+            current &&
+            eligible.includes(current) &&
+            current.isConfigured()
+        ) ? current : configuredEligible[0];
+        const activeName = activeProvider.name;
+        const active = activeProvider;
+
         const geminiProvider = this.providers.get('gemini');
+        const geminiEligible = eligible.some(p => p.name === 'gemini');
         const hasMultimodal = Array.isArray(messages) && messages.some(m => Array.isArray(m.attachments) && m.attachments.length > 0);
 
-        // Multimodal inputs (images, audio voice notes, PDFs) require Gemini inlineData support
-        if (hasMultimodal && geminiProvider?.isConfigured()) {
+        // Multimodal inputs (images, PDFs) require Gemini inlineData support, but only when Gemini is privacy-eligible.
+        if (hasMultimodal) {
+            if (!geminiEligible) {
+                throw new Error(
+                    'Image/PDF attachments require Gemini, but Gemini is not eligible for private data without paid billing. ' +
+                    'Enable paid Gemini billing (paidBilling=true) or mark the request as public sensitivity to keep private data ' +
+                    'off Google\'s free tier. Audio voice notes should already be transcribed via Groq Whisper before reaching LLMManager.'
+                );
+            }
+            if (!geminiProvider?.isConfigured()) {
+                throw new Error('Gemini API key is not configured; image/PDF attachments require Gemini.');
+            }
             return await geminiProvider.chat(messages, options);
         }
 
-        // Smart pre-routing: If primary is Groq and it's either in 429 cooldown OR single/rolling request exceeds safe TPM headroom,
-        // route directly to Gemini (1M TPM) without wasting latency/quota on doomed Groq calls.
+        // Smart pre-routing: If active is Groq and it's either in 429 cooldown OR request exceeds safe TPM headroom,
+        // route directly to another ELIGIBLE healthy provider (never to privacy-ineligible Gemini).
         let estGroqTokens = 0;
-        if (this.currentProviderName === 'groq' && geminiProvider?.isConfigured()) {
+        if (activeName === 'groq') {
+            const now = Date.now();
             const cooldownUntil = this.providerCooldownUntil.get('groq') || 0;
+            const groqInCooldown = now < cooldownUntil;
             estGroqTokens = this.estimateTokens(messages, options);
             const recentUsed = this._getRecentGroqTokens();
-            if (Date.now() < cooldownUntil || estGroqTokens > 4500 || (recentUsed + estGroqTokens) > 6200) {
-                return await geminiProvider.chat(messages, options);
+            if (groqInCooldown || estGroqTokens > 4500 || (recentUsed + estGroqTokens) > 6200) {
+                const preRouteCandidates = [];
+                if (geminiEligible && geminiProvider?.isConfigured() && now >= (this.providerCooldownUntil.get('gemini') || 0)) {
+                    preRouteCandidates.push(geminiProvider);
+                }
+                for (const p of eligible) {
+                    if (p.name === 'groq' || p.name === 'gemini' || !p.isConfigured()) continue;
+                    if (now >= (this.providerCooldownUntil.get(p.name) || 0)) {
+                        preRouteCandidates.push(p);
+                    }
+                }
+
+                for (const preRouteProvider of preRouteCandidates) {
+                    try {
+                        logger.info(`Pre-routing Groq request to eligible provider ${preRouteProvider.name}...`);
+                        return await preRouteProvider.chat(messages, options);
+                    } catch (preRouteError) {
+                        logger.warn(`Pre-routed provider ${preRouteProvider.name} failed: ${preRouteError.message}`);
+                        if (preRouteProvider.name === 'hermes' || this._isConnectionOrUnreachableError(preRouteError)) {
+                            this.providerCooldownUntil.set(preRouteProvider.name, Date.now() + 5 * 60 * 1000);
+                        } else if (/(?:429|rate limit|tokens per minute|request too large)/i.test(preRouteError.message || '')) {
+                            this.providerCooldownUntil.set(preRouteProvider.name, Date.now() + 35 * 1000);
+                        }
+                    }
+                }
+
+                if (preRouteCandidates.length > 0 && !groqInCooldown) {
+                    logger.info('Pre-routing unavailable; falling back to primary provider groq...');
+                }
             }
         }
 
+        const groqEntry = activeName === 'groq' ? this._recordGroqTokens(estGroqTokens) : null;
         try {
-            if (this.currentProviderName === 'groq') {
-                this._recordGroqTokens(estGroqTokens || this.estimateTokens(messages, options));
-            }
             const res = await active.chat(messages, options);
-            if (this.currentProviderName === 'groq' && res?.usage?.total_tokens) {
-                // Adjust rolling tracker toward actual reported tokens if higher
-                const delta = res.usage.total_tokens - (estGroqTokens || 0);
-                if (delta > 0) this._recordGroqTokens(delta);
-            }
+            // Replace the estimate with real usage: an overestimate would pre-route later requests for no reason
+            if (groqEntry && res?.usage?.total_tokens) groqEntry.tokens = res.usage.total_tokens;
             return res;
         } catch (primaryError) {
-            logger.warn(`Primary provider (${this.currentProviderName}) failed: ${primaryError.message}`);
+            logger.warn(`Primary provider (${activeName}) failed: ${primaryError.message}`);
+
+            const isGroqRateLimited = activeName === 'groq' &&
+                /(?:429|rate limit|tokens per minute|request too large)/i.test(primaryError.message || '');
 
             // Put Groq on a 35s cooldown whenever it hits 429 rate-limit / TPM saturation
-            if (this.currentProviderName === 'groq' && /(?:429|rate limit|tokens per minute|request too large)/i.test(primaryError.message || '')) {
+            if (isGroqRateLimited) {
                 this.providerCooldownUntil.set('groq', Date.now() + 35 * 1000);
+                if (groqEntry) groqEntry.tokens = 0; // a rejected request spends no quota
             }
 
-            // Find alternate configured provider for failover
-            let failoverProvider = null;
-            let failoverName = null;
+            // Failover ONLY to other eligible, configured, healthy providers
+            const failoverCandidates = eligible.filter(p => {
+                if (p.name === activeName || !p.isConfigured()) return false;
+                const cooldown = this.providerCooldownUntil.get(p.name) || 0;
+                return Date.now() >= cooldown;
+            });
 
-            for (const [name, provider] of this.providers.entries()) {
-                if (name !== this.currentProviderName && provider.isConfigured()) {
-                    failoverProvider = provider;
-                    failoverName = name;
-                    break;
+            if (failoverCandidates.length > 0) {
+                logger.info(`Attempting automatic failover to eligible provider ${failoverCandidates[0].name}...`);
+                const errors = [];
+                for (const failoverProvider of failoverCandidates) {
+                    const failoverName = failoverProvider.name;
+                    try {
+                        const result = await failoverProvider.chat(messages, options);
+                        result.note = `(Failover from ${activeName} to ${failoverName})`;
+                        return result;
+                    } catch (failoverError) {
+                        logger.error(`Failover to ${failoverName} also failed: ${failoverError.message}`);
+                        if (failoverName === 'hermes' || this._isConnectionOrUnreachableError(failoverError)) {
+                            this.providerCooldownUntil.set(failoverName, Date.now() + 5 * 60 * 1000);
+                        } else if (/(?:429|rate limit|tokens per minute|request too large)/i.test(failoverError.message || '')) {
+                            this.providerCooldownUntil.set(failoverName, Date.now() + 35 * 1000);
+                        }
+                        errors.push(`${failoverName}: ${failoverError.message}`);
+                    }
                 }
+                if (isGroqRateLimited && sensitivity !== 'public') {
+                    throw new Error(
+                        'All private $0 AI providers are currently rate-limited; refusing to send private data to unpaid Gemini. ' +
+                        'Try again in a few seconds or configure a free private backup (Cerebras / Cloudflare Workers AI).'
+                    );
+                }
+                throw new Error(`All eligible providers failed. Primary (${activeName}): ${primaryError.message} | Failover: ${errors.join(' ; ')}`);
             }
 
-            if (failoverProvider) {
-                logger.info(`Attempting automatic failover to ${failoverName}...`);
-                try {
-                    const result = await failoverProvider.chat(messages, options);
-                    result.note = `(Failover from ${this.currentProviderName} to ${failoverName})`;
-                    return result;
-                } catch (failoverError) {
-                    logger.error(`Failover to ${failoverName} also failed: ${failoverError.message}`);
-                    throw new Error(`All providers failed. Primary: ${primaryError.message} | Secondary: ${failoverError.message}`);
-                }
+            if (isGroqRateLimited && sensitivity !== 'public') {
+                throw new Error(
+                    'All private $0 AI providers are currently rate-limited; refusing to send private data to unpaid Gemini. ' +
+                    'Try again in a few seconds or configure a free private backup (Cerebras / Cloudflare Workers AI).'
+                );
             }
 
             throw primaryError;
@@ -386,12 +517,18 @@ class LLMManager {
         let promiseContinuations = 0;
         const maxPromiseContinuations = 2;
         let lastResponse = null;
+        const completedCalls = new Map(); // key -> whether it may repeat after a state change
+        const failedCalls = new Map(); // key -> failure count
+        const callCounts = {};
+        let stalledSteps = 0; // consecutive steps without progress
+        let refusedSteps = 0; // total steps that only hit guards or policy blocks, even with reads in between
 
-        while (currentStep < maxSteps) {
+        while (currentStep < maxSteps && stalledSteps < MAX_STALLED_STEPS && refusedSteps < MAX_STALLED_STEPS) {
             currentStep++;
 
             const currentOptions = {
                 ...options,
+                sensitivity: options.sensitivity,
                 tools: activeGroqTools,
                 geminiTools: activeGeminiTools
             };
@@ -459,11 +596,41 @@ class LLMManager {
             });
 
             // Execute each requested tool call
+            let progressed = false;
+            let refused = false;
             for (const call of response.toolCalls) {
                 const name = call.function?.name;
                 const rawArgs = call.function?.arguments;
-                const argPreview = typeof rawArgs === 'string' ? rawArgs.slice(0, 100) : JSON.stringify(rawArgs).slice(0, 100);
+                const argPreview = typeof rawArgs === 'string' ? rawArgs.slice(0, 100) : (JSON.stringify(rawArgs) || '').slice(0, 100);
                 logger.info(`[Agent Tool Call ${currentStep}] -> ${name}(${argPreview})`);
+
+                const parsedArgs = parseToolArgs(rawArgs);
+                const callKey = toolCallKey(name, parsedArgs);
+                // The system prompt names every tool, so models call ones they were not offered
+                const offered = new Set((Array.isArray(activeGroqTools) ? activeGroqTools : []).map(t => t.function?.name));
+                let skipReason = null;
+                if (!offered.has(name)) {
+                    skipReason = `${name} is not offered for this request.` +
+                        (offered.has('unlock_tools') ? ' Only if Lance explicitly asked for it, call unlock_tools first.' : '') +
+                        ' Otherwise answer Lance now.';
+                } else if (completedCalls.has(callKey)) {
+                    skipReason = 'This exact call already succeeded in this turn. Use its earlier result; do not repeat it.';
+                } else if (failedCalls.get(callKey) >= 2) {
+                    skipReason = 'This exact call already failed twice in this turn. Try something different or answer Lance now.';
+                } else if (callCounts[name] >= TOOL_CALL_CAPS[name]) {
+                    skipReason = `Per-turn limit for ${name} reached. Answer Lance now and mention anything left undone.`;
+                }
+                if (skipReason) {
+                    refused = true;
+                    logger.warn(`[Agent Loop Guard] Skipped ${name}: ${skipReason}`);
+                    workingMessages.push({
+                        role: 'tool',
+                        tool_call_id: call.id,
+                        name,
+                        content: JSON.stringify({ error: skipReason })
+                    });
+                    continue;
+                }
 
                 if (typeof onProgress === 'function') {
                     try {
@@ -483,6 +650,22 @@ class LLMManager {
                     result = await executeTool(name, rawArgs);
                 } catch (err) {
                     result = { error: err.message };
+                }
+
+                // A command that ran but exited non-zero (failing tests, no matches) still told the model something
+                if (!result?.error || typeof result.exitCode === 'number') {
+                    progressed = true;
+                    callCounts[name] = (callCounts[name] || 0) + 1;
+                    if (refreshesReads(name, parsedArgs)) {
+                        for (const [key, repeatable] of completedCalls) {
+                            if (repeatable) completedCalls.delete(key);
+                        }
+                        failedCalls.clear();
+                    }
+                    completedCalls.set(callKey, isRepeatableCall(name, parsedArgs));
+                } else {
+                    failedCalls.set(callKey, (failedCalls.get(callKey) || 0) + 1);
+                    if (/^Security Policy Block/.test(result.error)) refused = true;
                 }
 
                 // Dynamically expand active tool schemas when unlock_tools succeeds
@@ -529,18 +712,26 @@ class LLMManager {
                 workingMessages.push({
                     role: 'tool',
                     tool_call_id: call.id,
+                    name,
                     content: serializedResult
                 });
             }
+            stalledSteps = progressed ? 0 : stalledSteps + 1;
+            if (refused && !progressed) refusedSteps++;
         }
 
-        // If loop reached maxSteps, make one final call without tools and instruct model to summarize results
+        // Out of steps or making no progress: make one final call without tools and instruct model to summarize results
         try {
             workingMessages.push({
                 role: 'system',
                 content: '[SYSTEM]: Tool execution budget reached. Summarize what you found and accomplished clearly in plain text. NEVER output "[Called tool ...]" syntax.'
             });
-            const finalSummary = await this.chat(workingMessages, { ...options, tools: undefined, geminiTools: undefined });
+            const finalSummary = await this.chat(workingMessages, {
+                ...options,
+                sensitivity: options.sensitivity,
+                tools: undefined,
+                geminiTools: undefined
+            });
             const cleanSummary = this.extractTextualToolCalls(finalSummary.content || '').cleanContent;
             return {
                 ...finalSummary,

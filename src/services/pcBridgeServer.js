@@ -11,10 +11,85 @@ const ALLOWED_BRIDGE_OPS = new Set([
     'fetch_file_bytes'
 ]);
 
+const CAPTURE_PATH = '/api/capture';
+const CAPTURE_MAX_BYTES = 16 * 1024;
+const CAPTURE_FIELD_LIMITS = { text: 500, sender: 120, app: 60, routineId: 80, due: 64 };
+const CAPTURE_REQUIRED_FIELDS = {
+    commitment: ['text'],
+    unanswered: ['sender', 'text'],
+    routine_done: ['routineId']
+};
+
+function sendJson(res, status, body, headers = {}) {
+    if (res.headersSent || res.destroyed) return;
+    res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        // Never reuse a connection after a rejected request (its body may be unread)
+        ...(status >= 400 ? { Connection: 'close' } : {}),
+        ...headers
+    });
+    res.end(JSON.stringify(body));
+}
+
+/** Reads a request body up to maxBytes. Resolves null when the limit is exceeded. */
+function readLimitedBody(req, maxBytes) {
+    return new Promise((resolve, reject) => {
+        if (Number(req.headers['content-length']) > maxBytes) {
+            req.resume();
+            resolve(null);
+            return;
+        }
+        const chunks = [];
+        let size = 0;
+        const onData = (chunk) => {
+            size += chunk.length;
+            if (size > maxBytes) {
+                req.off('data', onData);
+                req.resume();
+                resolve(null);
+                return;
+            }
+            chunks.push(chunk);
+        };
+        req.on('data', onData);
+        req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        req.on('error', reject);
+        req.on('aborted', () => reject(new Error('Request aborted.')));
+    });
+}
+
+/** Whitelists fields for inbox capture; unknown fields are dropped. */
+function sanitizeCapture(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { error: 'Payload must be a JSON object.' };
+    }
+    const { type } = payload;
+    if (typeof type !== 'string' || !Object.hasOwn(CAPTURE_REQUIRED_FIELDS, type)) {
+        return { error: `"type" must be one of: ${Object.keys(CAPTURE_REQUIRED_FIELDS).join(', ')}.` };
+    }
+
+    const value = { type };
+    for (const [field, maxLength] of Object.entries(CAPTURE_FIELD_LIMITS)) {
+        const input = payload[field];
+        if (input === undefined || input === null) continue;
+        if (typeof input !== 'string') return { error: `"${field}" must be a string.` };
+        const trimmed = input.trim();
+        if (trimmed.length > maxLength) return { error: `"${field}" exceeds ${maxLength} characters.` };
+        if (trimmed) value[field] = trimmed;
+    }
+
+    const missing = CAPTURE_REQUIRED_FIELDS[type].find((field) => !value[field]);
+    if (missing) return { error: `"${missing}" is required for type "${type}".` };
+    return { value };
+}
+
 class PcBridgeServer {
-    constructor({ config, ownerAvailability = null } = {}) {
+    constructor({ config, ownerAvailability = null, onCapture = null, getHealthMeta = null } = {}) {
         this.config = config;
         this.ownerAvailability = ownerAvailability;
+        this.onCapture = onCapture;
+        this.getHealthMeta = typeof getHealthMeta === 'function' ? getHealthMeta : null;
         this.httpServer = null;
         this.wss = null;
         this.activeClient = null;
@@ -75,10 +150,23 @@ class PcBridgeServer {
                     deployment: this.config?.deployment?.mode || 'local',
                     bridgeEnabled: this.isEnabled(),
                     bridgeConnected: this.isConnected(),
-                    uptimeSec: Math.floor(process.uptime())
+                    uptimeSec: Math.floor(process.uptime()),
+                    discordReady: false
                 };
+                try {
+                    Object.assign(payload, this.getHealthMeta?.() || {});
+                } catch (err) {
+                    logger.warn(`PcBridgeServer: Health metadata failed: ${err.message}`);
+                }
                 res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
                 res.end(JSON.stringify(payload));
+                return;
+            }
+            if (req.method === 'POST' && (req.url || '').split('?')[0] === CAPTURE_PATH) {
+                this._handleCapture(req, res).catch((err) => {
+                    logger.warn(`PcBridgeServer: Capture request failed: ${err.message}`);
+                    sendJson(res, 500, { ok: false, error: 'Capture failed.' });
+                });
                 return;
             }
             res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -114,6 +202,61 @@ class PcBridgeServer {
         });
     }
 
+    /** Returns the device name for a valid Bearer token, otherwise null. */
+    _authenticateCapture(header) {
+        const match = /^Bearer +(\S+) *$/i.exec(header || '');
+        if (!match) return null;
+
+        // Compare fixed-length digests so token length does not leak through timing
+        const digest = (token) => crypto.createHash('sha256').update(token, 'utf8').digest();
+        const provided = digest(match[1]);
+        let device = null;
+        for (const entry of this.config?.capture?.tokens || []) {
+            if (typeof entry?.token !== 'string' || !entry.token) continue;
+            if (crypto.timingSafeEqual(provided, digest(entry.token))) {
+                device = entry.device || 'default';
+            }
+        }
+        return device;
+    }
+
+    /** Inbox-only ingestion: never executes tools or touches files. */
+    async _handleCapture(req, res) {
+        const device = this._authenticateCapture(req.headers.authorization);
+        if (!device) {
+            sendJson(res, 401, { ok: false, error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+            return;
+        }
+
+        const body = await readLimitedBody(req, CAPTURE_MAX_BYTES);
+        if (body === null) {
+            sendJson(res, 413, { ok: false, error: 'Payload too large.' });
+            return;
+        }
+
+        let payload;
+        try {
+            payload = JSON.parse(body);
+        } catch (e) {
+            sendJson(res, 400, { ok: false, error: 'Invalid JSON.' });
+            return;
+        }
+
+        const { value, error } = sanitizeCapture(payload);
+        if (error) {
+            sendJson(res, 400, { ok: false, error });
+            return;
+        }
+
+        if (typeof this.onCapture !== 'function') {
+            sendJson(res, 503, { ok: false, error: 'Capture is not configured.' });
+            return;
+        }
+
+        const result = await this.onCapture(device, value);
+        sendJson(res, 200, { ok: true, id: result?.id ?? crypto.randomUUID(), device });
+    }
+
     _handleConnection(ws) {
         const nonce = crypto.randomBytes(32).toString('hex');
         let authenticated = false;
@@ -134,6 +277,8 @@ class PcBridgeServer {
             } catch (e) {
                 return;
             }
+
+            if (!msg || typeof msg !== 'object') return;
 
             if (!authenticated) {
                 if (msg.type !== 'auth_response') {
@@ -160,6 +305,12 @@ class PcBridgeServer {
                     return;
                 }
 
+                const { clientNonce } = msg;
+                if (typeof clientNonce !== 'string' || clientNonce.length < 16 || clientNonce.length > 256) {
+                    try { ws.close(4003, 'Missing or invalid clientNonce'); } catch (e) {}
+                    return;
+                }
+
                 authenticated = true;
                 clearTimeout(authTimeout);
 
@@ -175,7 +326,11 @@ class PcBridgeServer {
                     lastSeenAt: Date.now()
                 };
 
-                ws.send(JSON.stringify({ type: 'auth_ok', serverTs: Date.now() }));
+                const serverHmac = crypto
+                    .createHmac('sha256', this.config.deployment.bridgeSecret)
+                    .update(`${clientNonce}:${nonce}:${ts}`)
+                    .digest('hex');
+                ws.send(JSON.stringify({ type: 'auth_ok', serverHmac, ts }));
                 logger.success(`PcBridgeServer: PC Companion "${this.connectedMeta.deviceName}" authenticated and connected.`);
                 return;
             }

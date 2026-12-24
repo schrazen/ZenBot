@@ -96,7 +96,10 @@ class FactStore {
 
     search(query, topK = 5) {
         if (!query || !this.facts.length) return [];
-        const ftsMatches = this.sqlite?.isReady() ? this.sqlite.searchFactsBM25(query, topK) : [];
+        // The SQLite index can still hold facts since removed from the JSON file, which is the source of truth
+        const liveIds = new Set(this.facts.map(f => f.id));
+        const ftsMatches = (this.sqlite?.isReady() ? this.sqlite.searchFactsBM25(query, topK) : [])
+            .filter(f => liveIds.has(f.id));
         const words = query.toLowerCase().split(/\s+/).filter(w => w.length > 2);
 
         if (!words.length && ftsMatches.length === 0) return this.facts.slice(-topK);

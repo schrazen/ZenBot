@@ -5,14 +5,23 @@
  * while the main bot process is offline for upgrades or maintenance.
  */
 
+if (!process.env.ZENBOT_LOG_SOURCE) process.env.ZENBOT_LOG_SOURCE = 'maint';
+
 const fs = require('fs');
 const path = require('path');
 const { Client, GatewayIntentBits, Partials, ActivityType } = require('discord.js');
 const config = require('../src/config');
 const logger = require('../src/utils/logger');
+const { startLocalControl, PIPE_NAMES } = require('../src/utils/localControl');
 
 const STATE_FILE = path.join(config.paths.data, 'maintenance_state.json');
 const COOLDOWN_MS = 8000;
+let localControl = null;
+
+async function closeLocalControl() {
+    await localControl?.close().catch(() => {});
+    localControl = null;
+}
 
 function parseReason() {
     const argv = process.argv.slice(2);
@@ -63,12 +72,6 @@ async function main() {
     }
 
     const reason = parseReason();
-    writeMaintenanceState({
-        active: true,
-        pid: process.pid,
-        reason,
-        startedAt: Date.now()
-    });
 
     const client = new Client({
         intents: [
@@ -142,10 +145,11 @@ async function main() {
         }
     });
 
-    const shutdown = (signal) => {
+    const shutdown = async (signal) => {
         logger.info(`Maintenance responder shutting down (${signal})...`);
         clearMaintenanceState();
         try { client.destroy(); } catch (e) {}
+        await closeLocalControl();
         process.exit(0);
     };
 
@@ -153,11 +157,32 @@ async function main() {
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('exit', clearMaintenanceState);
 
+    localControl = await startLocalControl({
+        pipeName: PIPE_NAMES.BOT,
+        role: 'maintenance',
+        getStatus: () => ({
+            mode: 'maintenance',
+            discordReady: client?.ws?.status === 0 && Boolean(client?.user),
+            discordTag: client?.user?.tag || null,
+            maintenanceReason: reason
+        }),
+        onStop: () => shutdown('PIPE_STOP')
+    });
+
+    // Written only after the pipe is ours, so a rejected duplicate leaves the live state alone
+    writeMaintenanceState({
+        active: true,
+        pid: process.pid,
+        reason,
+        startedAt: Date.now()
+    });
+
     await client.login(token);
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
     clearMaintenanceState();
     logger.error(`Maintenance Mode fatal error: ${err.message}`);
+    await closeLocalControl();
     process.exit(1);
 });

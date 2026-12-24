@@ -6,6 +6,10 @@
   "scripts": {
     "start": "node index.js",
     "dev": "node --watch index.js",
+    "test": "node --test test/*.test.js",
+    "launcher:build": "dotnet build tools/launcher/ZenLauncher.csproj -c Release",
+    "launcher": "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& '.\\\\launch-dashboard.cmd'\"",
+    "launcher:shortcut": "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/create-launcher-shortcut.ps1",
     "register:slash": "node -e \"require('./src/handlers/slashCommands').registerSlashCommands(require('./src/config'))\"",
     "test:llm": "node -e \"const LLM = require('./src/services/llm'); const c = require('./src/config'); const m = new LLM(c); m.chat([{role:'user', content:'Hi'}], {}).then(r=>console.log(r)).catch(console.error);\""
   },

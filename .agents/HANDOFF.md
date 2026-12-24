@@ -1,0 +1,50 @@
+# ZenBot Handoff Log
+
+- **2026-12-24 (Phase 0 + Phase 1 Complete)**:
+  - Completed 2-round architectural debate with Claude Opus (`claude-worker-1`), grounded in codebase, runtime logs, and provider privacy policies.
+  - **Phase 0 (Security, Reliability & $0 Privacy Routing)**:
+    - `src/core/trustContext.js`: one-way sticky taint enforcement (blocks shell, writes, edits, self-upgrade, posting, lifecycle, `send_file_to_owner`, plus persistence tools `schedule_automation`/`delete_automation`/`delete_reminder`/`remember_fact`/`save_preference`/`update_project_task`/`set_owner_availability`/`set_persona_mode`) + `markSensitiveRead()` blocking web exfiltration after local file reads.
+    - `src/core/modelPolicy.js` + `src/services/llm/index.js`: defaults to `sensitivity: 'private'`; NEVER routes or fails over private prompts/attachments to unpaid Gemini. Added $0 privacy-safe providers: `cerebras.js`, `cloudflare.js`, `openrouter.js` (always sends `provider: { zdr: true, data_collection: 'deny' }`).
+    - `src/services/llm/gemini.js`: native `functionCall` / `functionResponse` + Gemini 3 `thoughtSignature` cache.
+    - `src/services/llm/groq.js`: Whisper `transcribeAudio()` (`whisper-large-v3-turbo`).
+    - `src/handlers/messageHandler.js`: DM-only + explicit proposal ID upgrade approval gate (no bare `yes`/`sure`/`sige`); transcribe-first voice notes; per-turn `TrustContext` + sensitivity.
+    - `src/services/automationService.js`: background watchers run tainted with `isDM: false` (no shell/self-upgrade); `Asia/Manila` timezone scheduling.
+    - `src/services/goalService.js`: per-step `getToolsForQuery` + `geminiTools` + honest verification.
+    - `src/services/pcBridgeServer.js` & `scripts/pc-bridge.js`: mutual HMAC server proof (`serverHmac`), `ws://` restricted to loopback/Tailscale CGNAT, constant-time Bearer `POST /api/capture` (<=16KB, inbox-only, preserves `due`).
+    - `src/config.js`, `Dockerfile`, `deploy/zenbot.service`, `index.js`: `TZ=Asia/Manila`, lifecycle exit logging, optional `DEADMAN_PING_URL`.
+  - **Phase 1 (Daily JARVIS Spine — Lance's Pain Points)**:
+    - `src/core/dailyStore.js`: SQLite tables (`routines`, `vip_contacts`, `unanswered_messages`, `commitments`, `deliveries` with `message_id`, `sensor_state`) + starter OJT (`ojtracker`), Genshin, MCOC, Silver Palace routines in `Asia/Manila`.
+    - `src/core/notifyService.js`: single deduped delivery pipe; deletes delivery row on send failure so transient errors retry; records Discord `message_id` for feedback.
+    - `src/services/unansweredService.js`: zero-LLM Discord VIP tracking + auto-clear on owner reply + Messenger/Android capture intake + 4h backoff / max 3 nudges (fixes repeat-DM spam bug) + only counts sent nudges.
+    - `src/services/dailyBriefService.js`: deterministic Open-Meteo Pasig weather + morning (08:00 PHT) & return-after-90m-idle brief.
+    - `src/bot.js`: wired all services, `onCapture` (fails cleanly on missing routine/save failure), stale `maintenance_state.json` cleanup, dead-man's switch, clean `stop()`.
+    - `src/handlers/commandHandler.js` & `src/services/llm/toolDefinitions.js`: `!brief`/`!daily`, `!routines`/`!ojt`/`!games`, `!done`, `!routine`, `!vip`/`!unanswered`, DM-only zero-LLM `!files` picker, interactive buttons with feedback recording (including snooze), and 5 daily JARVIS agent tools.
+    - `scripts/quick-capture.ps1` (`Ctrl+Alt+Z` offline-queuing launcher, 0 parse errors), `.env.example`, `security.env.example`, `docs/DAILY_JARVIS_SETUP.md`.
+  - **Verification**: `npm test` → **28 pass, 0 fail, 0 todo** (`4.3s`). All changed `.js` files pass `node --check`.
+  - **Follow-up notes (not blocking)**:
+    - `ws` is currently resolved transitively in `node_modules` — consider adding it explicitly to `package.json` dependencies later.
+    - Some legacy staging strings in `toolDefinitions.js` still mention replying `"approve"` / `"yes"` — update those prompt strings to `approve upg_<id>` when convenient.
+
+- **2026-12-24 (ZenBot Desktop Control Center Complete)**:
+  - Consulted Claude Pro Opus (`claude-worker-1`) for the full UI/UX & desktop architecture direction and implemented the approved design end-to-end.
+  - **Bot-Side Plumbing (Wave 1)**:
+    - `src/utils/localControl.js` (new): native Node `net` named-pipe control channel (`\\.\pipe\zenbot-control` & `\\.\pipe\zenbot-bridge`) supporting `ping`, `status`, `stop`, `wake` + live-pipe duplicate-instance lock (`ZENBOT_ALREADY_RUNNING`).
+    - `src/utils/logger.js`: source-tagged log format `[YYYY-MM-DD HH:mm:ss] [LEVEL] [source] ...` (`ZENBOT_LOG_SOURCE`, defaults to `bot`).
+    - `src/bot.js`, `src/services/pcBridgeServer.js`, `scripts/maintenance-mode.js`, `scripts/pc-bridge.js`: wired control pipes, honest `discordReady` on `/health`, `_wakeFromStandby()`, idempotent `stop()`, sanitized `bridgeUrl` logging, and log source tags (`maint`, `bridge`).
+    - `deploy/install-windows-autostart.ps1`: added `-NoStart` switch.
+    - `scripts/ctl.js`: repo-scoped process detection (plus control-pipe PID check) and extended provider list (`groq`, `cloudflare`, `openrouter`, `cerebras`, `gemini`, `hermes`).
+    - `.gitignore` (ignored `tools/launcher/bin/` & `obj/`), `package.json` (`launcher`, `launcher:build`, `launcher:shortcut`).
+    - `test/local-control.test.js` (new).
+  - **Desktop App (Waves 2–3, Zero-NuGet `.NET 8` WPF)**:
+    - `tools/launcher/ZenLauncher.csproj`, `App.xaml(.cs)`, `Themes/DarkTheme.xaml`, `Models/LauncherModels.cs`, `launcher.config.json`.
+    - Branded icon assets: `tools/launcher/Assets/app-icon.png` (256x256) and `tools/launcher/Assets/app.ico` (16/24/32/48/256 px, emerald dot omitted at 16px).
+    - Services: `PipeControlClient.cs`, `EnvConfigService.cs` (Vault owner keys `VAULT_OWNER_DISCORD_ID`/`VAULT_OWNER_DISCORD_USERNAME`, `.bak` backups, override detection, in-place `bot_profile.json` write), `ProcessLifecycleService.cs` (detached node launch, 8s graceful stop -> force-stop confirmation, mutual exclusion, crash auto-restart 3/10m, cloud conflict guard, `SpawnedBridgePid`), `HealthMonitorService.cs` (2.5s fast + 15s slow polling), `LogTailService.cs` (truncation-aware, stack-trace grouping, secret redaction, 3,000-line cap), `TrayIconService.cs` (live state dot + separate `Exit Launcher` vs `Stop Bot`), `AutostartService.cs`.
+    - UI: `MainWindow.xaml(.cs)` (indigo `#818CF8` dark slate family, 1x4 cards, 2x4 Segoe MDL2 action grid, collapsible virtualized console with Ctrl+F/filters/pause/"N new lines"), plus 5 dialogs (`MaintenanceDialog`, `SetupCheckDialog`, `TasksDialog`, `BotSettingsDialog`, `ConfigKeysDialog`).
+  - **Wrappers & Docs (Wave 4)**:
+    - `launch-dashboard.cmd`, `scripts/create-launcher-shortcut.ps1`, `ZenBot App.bat`, `ZenBot App.vbs`, `tools/launcher/README.md`. (`zen.bat app` / `scripts/desktop-app.js` preserved as fallback.)
+  - **Verification**:
+    - `dotnet build tools/launcher/ZenLauncher.csproj -c Release --no-restore` → **Build succeeded (0 Warning(s), 0 Error(s))**.
+    - `ZenLauncher.exe` (148,480 B), `app.ico` (8,961 B), `app-icon.png` (5,764 B) verified; `bin/` and `obj/` confirmed git-ignored.
+    - `node --check` passed (`exit=0`) on all 7 modified/added JS files.
+    - `npm test` → **29 pass, 0 fail, 0 cancelled, 0 skipped** (`1.45s`).
+    - No edits to `zen.env`, `security.env`, or `.env`. Live bot/GUI launch not run during verification.

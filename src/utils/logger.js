@@ -38,7 +38,10 @@ function appendToLogFile(level, msg, args = []) {
         }
 
         const extra = args.length > 0 ? ' ' + args.map(formatArg).join(' ') : '';
-        const cleanLine = `[${formatDateTime()}] [${level}] ${String(msg).replace(ANSI_REGEX, '')}${extra.replace(ANSI_REGEX, '')}\n`;
+        const source = String(process.env.ZENBOT_LOG_SOURCE || 'bot').trim().toLowerCase() || 'bot';
+        const cleanMsg = String(msg).replace(ANSI_REGEX, '');
+        const cleanExtra = extra.replace(ANSI_REGEX, '');
+        const cleanLine = `[${formatDateTime()}] [${level}] [${source}] ${cleanMsg}${cleanExtra}\n`;
         fs.appendFileSync(LOG_FILE_PATH, cleanLine, 'utf8');
 
         _writesSinceTrim++;

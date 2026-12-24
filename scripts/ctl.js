@@ -160,7 +160,60 @@ function listNodeProcesses({ fresh = false } = {}) {
     return list;
 }
 
+function normalizePath(value) {
+    return String(value || '').replace(/[\\/]+/g, '/').toLowerCase();
+}
+
+/** True when the command line names this repo's own copy of the script by absolute path. */
+function runsRepoScript(commandLine, relScript) {
+    const target = normalizePath(`${ROOT_DIR}/${relScript}`);
+    const cmd = normalizePath(commandLine);
+    const idx = cmd.indexOf(target);
+    return idx !== -1 && /^(?:$|[\s"'])/.test(cmd.slice(idx + target.length));
+}
+
+function readRecordedPids() {
+    const pids = new Set();
+    try {
+        pids.add(parseInt(fs.readFileSync(PID_FILE, 'utf8').trim(), 10));
+    } catch (e) {}
+    try {
+        const state = JSON.parse(fs.readFileSync(MAINT_STATE_FILE, 'utf8'));
+        if (state?.active) pids.add(Number(state.pid));
+    } catch (e) {}
+    return pids;
+}
+
+/**
+ * PID reported by this repo's control pipe. Covers relative launches such as
+ * `npm start` or `node index.js`, whose command line never mentions ROOT_DIR.
+ * Queried in a child process because the callers here are synchronous.
+ */
+function getControlPipePid() {
+    const script = "const c=require(process.argv[1]);c.queryLocalControl(c.PIPE_NAMES.BOT,'status').then(r=>process.stdout.write(JSON.stringify(r)))";
+    try {
+        const out = execFileSync(process.execPath, ['-e', script, path.join(ROOT_DIR, 'src', 'utils', 'localControl.js')], {
+            encoding: 'utf8',
+            windowsHide: true,
+            timeout: 2500,
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+        const status = JSON.parse(out);
+        return normalizePath(status?.repoRoot) === normalizePath(ROOT_DIR) ? status.pid : null;
+    } catch (e) {
+        return null;
+    }
+}
+
 function classifyProcesses(procs) {
+    const recordedPids = readRecordedPids();
+    let pipePid;
+    const belongsToRepo = (p, relScript) => {
+        if (runsRepoScript(p.CommandLine, relScript) || recordedPids.has(p.ProcessId)) return true;
+        if (pipePid === undefined) pipePid = getControlPipePid();
+        return p.ProcessId === pipePid;
+    };
+
     const mainProcs = [];
     const maintProcs = [];
     const appProcs = [];
@@ -169,11 +222,13 @@ function classifyProcesses(procs) {
         const lower = (p.CommandLine || '').toLowerCase();
         if (lower.includes('ctl.js') || lower.includes('mcp')) continue;
         if (lower.includes('maintenance-mode.js')) {
-            maintProcs.push(p);
+            if (belongsToRepo(p, 'scripts/maintenance-mode.js')) maintProcs.push(p);
         } else if (lower.includes('desktop-app.js')) {
-            appProcs.push(p);
+            // Never killed (status flag only), so the relative form used by ZenBot App.bat also counts
+            const relative = /(?:^|[\s"'])(?:\.\/)?scripts\/desktop-app\.js/.test(normalizePath(p.CommandLine));
+            if (relative || runsRepoScript(p.CommandLine, 'scripts/desktop-app.js')) appProcs.push(p);
         } else if (/(?:^|[\s"'\\\/])index\.js(?:$|[\s"'])/.test(lower)) {
-            mainProcs.push(p);
+            if (belongsToRepo(p, 'index.js')) mainProcs.push(p);
         }
     }
     return { mainProcs, maintProcs, appProcs };
@@ -240,12 +295,13 @@ function getEnvSummary() {
 }
 
 /**
- * Safely updates DEFAULT_PROVIDER in zen.env ('groq' or 'gemini').
+ * Safely updates DEFAULT_PROVIDER in zen.env.
  */
 function setDefaultProvider(nextProvider) {
     const clean = String(nextProvider || '').toLowerCase().trim();
-    if (!['groq', 'gemini', 'hermes'].includes(clean)) {
-        return { success: false, error: 'Provider must be "groq", "gemini", or "hermes".' };
+    const allowed = ['groq', 'cloudflare', 'openrouter', 'cerebras', 'gemini', 'hermes'];
+    if (!allowed.includes(clean)) {
+        return { success: false, error: `Provider must be one of: ${allowed.join(', ')}.` };
     }
     try {
         if (!fs.existsSync(ENV_FILE)) {

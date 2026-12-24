@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Installs or removes a silent Windows Task Scheduler auto-start task for ZenBot.
 .PARAMETER Mode
@@ -6,11 +6,14 @@
     "local"  (Fallback — runs full local ZenBot daemon index.js at Windows login)
 .PARAMETER Uninstall
     Removes the scheduled auto-start task.
+.PARAMETER NoStart
+    Installs the task without starting it immediately.
 #>
 param(
     [ValidateSet("bridge", "local")]
     [string]$Mode = "bridge",
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$NoStart
 )
 
 $TaskName = "ZenBotAutoStart"
@@ -63,5 +66,9 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 Write-Host "Installed Windows auto-start task '$TaskName' ($Mode mode -> $ScriptRel)." -ForegroundColor Green
-Write-Host "Starting task right now..." -ForegroundColor Cyan
-Start-ScheduledTask -TaskName $TaskName
+if ($NoStart) {
+    Write-Host "Installed task without starting (-NoStart)."
+} else {
+    Write-Host "Starting task right now..." -ForegroundColor Cyan
+    Start-ScheduledTask -TaskName $TaskName
+}

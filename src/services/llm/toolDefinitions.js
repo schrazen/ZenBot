@@ -8,6 +8,16 @@ const path = require('path');
 const defaultConfig = require('../../config');
 const lifecycle = require('../../utils/lifecycle');
 const logger = require('../../utils/logger');
+const { createTrustContext, UNTRUSTED_SOURCE_TOOLS, TAINT_BLOCKED_TOOLS } = require('../../core/trustContext');
+
+// Tools whose results put local or private data into the model's context
+const LOCAL_READ_TOOLS = new Set([
+    'read_file',
+    'search_files',
+    'list_directory',
+    'find_files',
+    'search_memory'
+]);
 
 const HIGH_SECURITY_TOOLS = new Set([
     'read_file',
@@ -27,6 +37,13 @@ const CLOUD_BLOCKED_TOOLS = new Set([
     'edit_file',
     'propose_self_upgrade',
     'run_command'
+]);
+
+const OWNER_ONLY_TOOLS = new Set([
+    'manage_daily_routine',
+    'manage_vip_contact',
+    'manage_unanswered',
+    'add_commitment'
 ]);
 
 const VAULT_PROXY_TOOLS = new Set([
@@ -582,14 +599,142 @@ const toolSpecs = [
         }
     },
     {
+        name: 'manage_daily_routine',
+        description: 'List, complete, snooze, add, toggle, or delete Lance\'s daily routines (OJT Tracker, Genshin, MCOC, Silver Palace) with streaks and PHT reset times.',
+        parameters: {
+            type: 'object',
+            properties: {
+                action: {
+                    type: 'string',
+                    description: 'Action: "list" | "complete" | "snooze" | "add" | "toggle" | "delete".'
+                },
+                id: {
+                    type: 'string',
+                    description: 'Routine ID (e.g. "ojt_daily", "genshin_daily") for complete/snooze/toggle/delete.'
+                },
+                name: {
+                    type: 'string',
+                    description: 'Routine display name (required for add).'
+                },
+                category: {
+                    type: 'string',
+                    description: 'Routine category such as "ojt", "game", or "general" (for add).'
+                },
+                resetHour: {
+                    type: 'integer',
+                    description: 'Daily reset hour 0-23 in Asia/Manila (for add, default 4).'
+                },
+                resetMinute: {
+                    type: 'integer',
+                    description: 'Daily reset minute 0-59 (for add, default 0).'
+                },
+                daysOfWeek: {
+                    type: 'string',
+                    description: 'Comma-separated weekdays 0-6 (0=Sun), e.g. "1,2,3,4,5", or "*" for daily (for add).'
+                },
+                snoozeHours: {
+                    type: 'number',
+                    description: 'Hours to snooze (for snooze, default 2).'
+                }
+            },
+            required: ['action']
+        }
+    },
+    {
+        name: 'manage_vip_contact',
+        description: 'List, add, or remove VIP contacts (Discord users or Messenger/external names) who trigger unanswered-message nudges.',
+        parameters: {
+            type: 'object',
+            properties: {
+                action: {
+                    type: 'string',
+                    description: 'Action: "list" | "add" | "remove".'
+                },
+                id: {
+                    type: 'string',
+                    description: 'VIP contact ID (for remove).'
+                },
+                name: {
+                    type: 'string',
+                    description: 'VIP contact display name (required for add).'
+                },
+                source: {
+                    type: 'string',
+                    description: 'Source platform: "discord" (default) or "messenger".'
+                },
+                discordUserId: {
+                    type: 'string',
+                    description: 'Discord user ID for discord VIP contacts.'
+                },
+                channelId: {
+                    type: 'string',
+                    description: 'Optional watched Discord channel ID for this VIP.'
+                },
+                nudgeDelayMins: {
+                    type: 'integer',
+                    description: 'Minutes to wait before nudging (default 45).'
+                }
+            },
+            required: ['action']
+        }
+    },
+    {
+        name: 'manage_unanswered',
+        description: 'List pending unanswered VIP messages or mark one replied, snoozed, or dismissed.',
+        parameters: {
+            type: 'object',
+            properties: {
+                action: {
+                    type: 'string',
+                    description: 'Action: "list" | "mark_replied" | "snooze" | "dismiss".'
+                },
+                id: {
+                    type: 'string',
+                    description: 'Unanswered message ID (for mark_replied/snooze/dismiss).'
+                },
+                snoozeHours: {
+                    type: 'number',
+                    description: 'Hours to snooze (for snooze, default 1).'
+                }
+            },
+            required: ['action']
+        }
+    },
+    {
+        name: 'add_commitment',
+        description: 'Record a promise or commitment Lance made, optionally with a due date/time.',
+        parameters: {
+            type: 'object',
+            properties: {
+                what: {
+                    type: 'string',
+                    description: 'The commitment or promise to track.'
+                },
+                due: {
+                    type: 'string',
+                    description: 'Optional due date/time (ISO date string, Unix ms, or natural date like "tomorrow at 5pm").'
+                }
+            },
+            required: ['what']
+        }
+    },
+    {
+        name: 'get_daily_brief',
+        description: 'Get the deterministic zero-LLM Daily JARVIS brief: unanswered VIPs, pending dailies/routines, commitments/reminders, and Pasig weather.',
+        parameters: {
+            type: 'object',
+            properties: {}
+        }
+    },
+    {
         name: 'unlock_tools',
-        description: 'Unlock additional tool categories ONLY when a tool you need is missing from your active list (never call this if you already have the needed tool). Categories: "files", "code_edit", "discord", "memory", "web", "scheduling", or "all".',
+        description: 'Unlock additional tool categories ONLY when a tool you need is missing from your active list (never call this if you already have the needed tool). Categories: "files", "code_edit", "discord", "memory", "web", "scheduling", "daily", or "all".',
         parameters: {
             type: 'object',
             properties: {
                 categories: {
                     type: 'string',
-                    description: 'Comma-separated categories to unlock: "files", "code_edit", "discord", "memory", "web", "scheduling", or "all".'
+                    description: 'Comma-separated categories to unlock: "files", "code_edit", "discord", "memory", "web", "scheduling", "daily", or "all".'
                 }
             },
             required: ['categories']
@@ -604,8 +749,57 @@ const TOOL_CATEGORIES = {
     lifecycle: ['control_bot_lifecycle'],
     memory: ['remember_fact', 'save_preference', 'search_memory', 'set_persona_mode', 'update_project_task'],
     web: ['web_search', 'fetch_web_page'],
-    scheduling: ['set_reminder', 'list_reminders', 'delete_reminder', 'schedule_automation', 'list_automations', 'delete_automation']
+    scheduling: ['set_reminder', 'list_reminders', 'delete_reminder', 'schedule_automation', 'list_automations', 'delete_automation'],
+    daily: ['manage_daily_routine', 'manage_vip_contact', 'manage_unanswered', 'add_commitment', 'get_daily_brief']
 };
+
+// Greetings, mic checks and "stop": a message made only of these words asks for no action.
+// Confirmations ("yes", "sure", "do it") are deliberately absent, since they can approve one.
+const SMALL_TALK_CORE = new Set(['hello', 'hi', 'hey', 'yo', 'sup', 'test', 'testing', 'ping', 'stop', 'thanks', 'thank', 'ty', 'lol', 'lmao', 'haha', 'hehe']);
+const SMALL_TALK_FILLER = new Set(['im', 'i', 'am', 'just', 'only', 'a', 'this', 'is', 'how', 'are', 'you', 'u', 'there', 'again', 'world', 'bot', 'zen', 'zenbot', 'bro', 'po', 'lang']);
+
+function isSmallTalk(text = '') {
+    const words = String(text)
+        .toLowerCase()
+        .replace(/<@[!&]?\d+>/g, ' ')
+        .replace(/['’]/g, '')
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter(Boolean);
+    // "test again", "test this" and "stop 3" point at something, so they are requests; "test 123" is a mic check
+    if (/\b(?:test|stop|ping) (?:this|again)\b/.test(words.join(' '))) return false;
+    const digits = words.filter(w => /^\d+$/.test(w));
+    if (digits.length > 0 && !/^123\d*$/.test(digits.join(''))) return false;
+    return words.some(w => SMALL_TALK_CORE.has(w)) &&
+        words.every(w => SMALL_TALK_CORE.has(w) || SMALL_TALK_FILLER.has(w) || digits.includes(w));
+}
+
+// Never offered on a guess: the agent has to ask for these through unlock_tools
+const FALLBACK_WITHHELD_TOOLS = [
+    'post_discord_message',
+    'delete_discord_message',
+    'edit_discord_message',
+    'react_discord_message',
+    'set_owner_availability',
+    'set_persona_mode',
+    'update_project_task'
+];
+
+/** Llama models often send numbers and booleans as strings; restore the schema's types. */
+function coerceArgs(name, args) {
+    const properties = toolSpecs.find(s => s.name === name)?.parameters?.properties;
+    if (!properties) return args;
+    const out = { ...args };
+    for (const [key, value] of Object.entries(out)) {
+        const type = properties[key]?.type;
+        if (typeof value !== 'string') continue;
+        if ((type === 'integer' || type === 'number') && value.trim() && Number.isFinite(Number(value))) {
+            out[key] = Number(value);
+        } else if (type === 'boolean' && /^(?:true|false)$/i.test(value)) {
+            out[key] = value.toLowerCase() === 'true';
+        }
+    }
+    return out;
+}
 
 function _filterSpecs(allowedNames = null) {
     if (!allowedNames) return toolSpecs;
@@ -694,12 +888,22 @@ function inferToolNamesForQuery(query = '', optionsOrExtras = []) {
         matchedAny = true;
     }
 
+    if (/\b(?:ojt|ojtracker|mcoc|genshin|silver\s*palace|dail(?:y|ies)|routines?|brief|vip|messenger|unanswered|replied|commitments?)\b/i.test(text)) {
+        addCategory('daily');
+        matchedAny = true;
+    }
+
     // Fallback for short/ambiguous follow-ups (e.g. "show it", "what happened", "check again")
+    // Unknown intent gets read access only; see FALLBACK_WITHHELD_TOOLS.
     if (!matchedAny) {
+        const requested = new Set(names);
         addCategory('files');
         addCategory('discord');
         addCategory('memory');
         addCategory('web');
+        for (const name of FALLBACK_WITHHELD_TOOLS) {
+            if (!requested.has(name)) names.delete(name);
+        }
     }
 
     return Array.from(names);
@@ -765,7 +969,7 @@ function getGeminiTools(allowedNames = null) {
 /**
  * Executes a tool by name with arguments against the corresponding service.
  */
-async function executeTool(name, rawArgs, { config, workspaceService, reminderService, webSearchService, automationService, selfUpgradeService, channelHistory, ownerAvailability, memoryManager, botProfileService, pcBridgeServer, sentFilesInTurn, client, automationState, channelCheckStats, userId, username, channelId, isDM = false, skipExit = false }) {
+async function executeTool(name, rawArgs, { config, workspaceService, reminderService, webSearchService, automationService, selfUpgradeService, channelHistory, ownerAvailability, memoryManager, botProfileService, pcBridgeServer, dailyStore, unansweredService, dailyBriefService, sentFilesInTurn, client, automationState, channelCheckStats, userId, username, channelId, isDM = false, skipExit = false, trustContext }) {
     let args = rawArgs;
     if (typeof args === 'string') {
         try {
@@ -774,7 +978,15 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
             return { error: `Failed to parse tool arguments: ${e.message}` };
         }
     }
-    args = args || {};
+    args = coerceArgs(name, args || {});
+
+    if (trustContext) {
+        const check = trustContext.canUseTool(name);
+        if (!check.allowed) {
+            logger.warn(`[SECURITY BLOCK] Trust policy denied ${name}: ${check.reason}`);
+            return { error: 'Security Policy Block: ' + check.reason };
+        }
+    }
 
     const secConfig = (config && config.security) ? config : defaultConfig;
     const isCloud = Boolean(secConfig.deployment?.isCloud);
@@ -885,6 +1097,11 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
         }
         return null;
     };
+
+    if (OWNER_ONLY_TOOLS.has(name)) {
+        const authErr = ensureOwnerModerationAuth();
+        if (authErr) return authErr;
+    }
 
     try {
         switch (name) {
@@ -1521,6 +1738,257 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                 return automationService.deleteAutomation(args.id, userId);
             }
 
+            case 'manage_daily_routine': {
+                if (!dailyStore) return { error: 'DailyStore is not available.' };
+                const action = String(args.action || 'list').toLowerCase().trim();
+                if (action === 'list') {
+                    const now = Date.now();
+                    const routines = dailyStore.listRoutines({ includeDisabled: true }) || [];
+                    let pendingIds = new Set();
+                    try {
+                        pendingIds = new Set((dailyStore.getPendingRoutinesForNow(now) || []).map(r => r.id));
+                    } catch (e) {}
+                    return {
+                        count: routines.length,
+                        routines: routines.map(r => ({
+                            id: r.id,
+                            name: r.name,
+                            category: r.category,
+                            enabled: Boolean(r.enabled),
+                            streak: Number(r.streak) || 0,
+                            resetHour: r.reset_hour,
+                            resetMinute: r.reset_minute,
+                            daysOfWeek: r.days_of_week,
+                            pending: pendingIds.has(r.id),
+                            snoozedUntil: Number(r.snoozed_until) || 0,
+                            lastCompletedCycle: r.last_completed_cycle || null,
+                            lastCompletedAt: r.last_completed_at || null
+                        }))
+                    };
+                }
+                if (action === 'complete' || action === 'done') {
+                    if (!args.id) return { error: 'Routine id is required for complete.' };
+                    const routine = dailyStore.completeRoutine(String(args.id));
+                    if (!routine) return { error: `Routine "${args.id}" not found.` };
+                    return {
+                        success: true,
+                        id: routine.id,
+                        name: routine.name,
+                        streak: Number(routine.streak) || 0,
+                        lastCompletedCycle: routine.last_completed_cycle
+                    };
+                }
+                if (action === 'snooze') {
+                    if (!args.id) return { error: 'Routine id is required for snooze.' };
+                    const rawHours = Number(args.snoozeHours);
+                    const hours = Number.isFinite(rawHours) && rawHours > 0 ? rawHours : 2;
+                    const routine = dailyStore.snoozeRoutine(String(args.id), hours * 60 * 60 * 1000);
+                    if (!routine) return { error: `Routine "${args.id}" not found.` };
+                    return {
+                        success: true,
+                        id: routine.id,
+                        name: routine.name,
+                        snoozedHours: hours,
+                        snoozedUntil: routine.snoozed_until
+                    };
+                }
+                if (action === 'add') {
+                    if (!args.name || !String(args.name).trim()) return { error: 'Routine name is required for add.' };
+                    const resetHour = Number.isFinite(Number(args.resetHour)) ? Math.max(0, Math.min(23, Math.trunc(Number(args.resetHour)))) : 4;
+                    const resetMinute = Number.isFinite(Number(args.resetMinute)) ? Math.max(0, Math.min(59, Math.trunc(Number(args.resetMinute)))) : 0;
+                    try {
+                        const routine = dailyStore.upsertRoutine({
+                            id: args.id ? String(args.id) : undefined,
+                            name: String(args.name).trim(),
+                            category: args.category ? String(args.category).trim() : 'general',
+                            resetHour,
+                            resetMinute,
+                            daysOfWeek: args.daysOfWeek !== undefined && args.daysOfWeek !== null ? args.daysOfWeek : '*',
+                            timezone: secConfig?.ownerTimezone || 'Asia/Manila'
+                        });
+                        if (!routine) return { error: 'DailyStore is unavailable.' };
+                        return {
+                            success: true,
+                            id: routine.id,
+                            name: routine.name,
+                            category: routine.category,
+                            resetHour: routine.reset_hour,
+                            resetMinute: routine.reset_minute,
+                            daysOfWeek: routine.days_of_week,
+                            enabled: Boolean(routine.enabled)
+                        };
+                    } catch (e) {
+                        return { error: e.message };
+                    }
+                }
+                if (action === 'toggle') {
+                    if (!args.id) return { error: 'Routine id is required for toggle.' };
+                    const routine = dailyStore.toggleRoutine(String(args.id));
+                    if (!routine) return { error: `Routine "${args.id}" not found.` };
+                    return { success: true, id: routine.id, name: routine.name, enabled: Boolean(routine.enabled) };
+                }
+                if (action === 'delete' || action === 'remove') {
+                    if (!args.id) return { error: 'Routine id is required for delete.' };
+                    const deleted = dailyStore.deleteRoutine(String(args.id));
+                    if (!deleted) return { error: `Routine "${args.id}" not found.` };
+                    return { success: true, id: String(args.id), deleted: true };
+                }
+                return { error: `Unknown manage_daily_routine action "${args.action}". Use list, complete, snooze, add, toggle, or delete.` };
+            }
+
+            case 'manage_vip_contact': {
+                if (!dailyStore) return { error: 'DailyStore is not available.' };
+                const action = String(args.action || 'list').toLowerCase().trim();
+                if (action === 'list') {
+                    const contacts = dailyStore.listVipContacts({ source: args.source || undefined }) || [];
+                    return {
+                        count: contacts.length,
+                        contacts: contacts.map(c => ({
+                            id: c.id,
+                            name: c.name,
+                            source: c.source,
+                            discordUserId: c.discord_user_id || null,
+                            channelId: c.channel_id || null,
+                            nudgeDelayMins: Number(c.nudge_delay_mins) || 45,
+                            enabled: Boolean(c.enabled)
+                        }))
+                    };
+                }
+                if (action === 'add') {
+                    const name = args.name ? String(args.name).trim() : '';
+                    if (!name) return { error: 'VIP contact name is required for add.' };
+                    const rawDelay = Number(args.nudgeDelayMins);
+                    const nudgeDelayMins = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.trunc(rawDelay) : 45;
+                    try {
+                        const contact = dailyStore.upsertVipContact({
+                            name,
+                            source: args.source ? String(args.source).toLowerCase().trim() : 'discord',
+                            discordUserId: args.discordUserId ? String(args.discordUserId) : null,
+                            channelId: args.channelId ? String(args.channelId) : null,
+                            nudgeDelayMins
+                        });
+                        if (!contact) return { error: 'DailyStore is unavailable.' };
+                        return {
+                            success: true,
+                            id: contact.id,
+                            name: contact.name,
+                            source: contact.source,
+                            discordUserId: contact.discord_user_id || null,
+                            channelId: contact.channel_id || null,
+                            nudgeDelayMins: Number(contact.nudge_delay_mins) || 45
+                        };
+                    } catch (e) {
+                        return { error: e.message };
+                    }
+                }
+                if (action === 'remove' || action === 'delete') {
+                    if (!args.id) return { error: 'VIP contact id is required for remove.' };
+                    const removed = dailyStore.removeVipContact(String(args.id));
+                    if (!removed) return { error: `VIP contact "${args.id}" not found.` };
+                    return { success: true, id: String(args.id), removed: true };
+                }
+                return { error: `Unknown manage_vip_contact action "${args.action}". Use list, add, or remove.` };
+            }
+
+            case 'manage_unanswered': {
+                if (!dailyStore) return { error: 'DailyStore is not available.' };
+                const action = String(args.action || 'list').toLowerCase().trim();
+                if (action === 'list') {
+                    const items = dailyStore.getPendingUnanswered(Date.now()) || [];
+                    return {
+                        count: items.length,
+                        items: items.map(item => ({
+                            id: item.id,
+                            source: item.source,
+                            senderName: item.sender_name || item.senderName || 'Unknown',
+                            channelId: item.channel_id || null,
+                            snippet: item.snippet || '',
+                            receivedAt: item.received_at || item.receivedAt || null,
+                            nudgeAt: item.nudge_at || null,
+                            snoozedUntil: item.snoozed_until || 0
+                        }))
+                    };
+                }
+                if (action === 'mark_replied' || action === 'replied' || action === 'done') {
+                    if (!args.id) return { error: 'Unanswered message id is required.' };
+                    const item = dailyStore.markUnansweredStatus(String(args.id), 'replied');
+                    if (!item) return { error: `Unanswered message "${args.id}" not found.` };
+                    return { success: true, id: item.id, status: item.status };
+                }
+                if (action === 'snooze') {
+                    if (!args.id) return { error: 'Unanswered message id is required for snooze.' };
+                    const rawHours = Number(args.snoozeHours);
+                    const hours = Number.isFinite(rawHours) && rawHours > 0 ? rawHours : 1;
+                    const item = dailyStore.snoozeUnanswered(String(args.id), hours * 60 * 60 * 1000);
+                    if (!item) return { error: `Unanswered message "${args.id}" not found.` };
+                    return { success: true, id: item.id, snoozedHours: hours, snoozedUntil: item.snoozed_until };
+                }
+                if (action === 'dismiss') {
+                    if (!args.id) return { error: 'Unanswered message id is required for dismiss.' };
+                    const item = dailyStore.markUnansweredStatus(String(args.id), 'dismissed');
+                    if (!item) return { error: `Unanswered message "${args.id}" not found.` };
+                    return { success: true, id: item.id, status: item.status };
+                }
+                return { error: `Unknown manage_unanswered action "${args.action}". Use list, mark_replied, snooze, or dismiss.` };
+            }
+
+            case 'add_commitment': {
+                if (!dailyStore) return { error: 'DailyStore is not available.' };
+                const what = String(args.what || '').trim();
+                if (!what) return { error: 'Commitment "what" is required.' };
+                let dueAt = null;
+                if (args.due !== undefined && args.due !== null && String(args.due).trim() !== '') {
+                    const rawDue = typeof args.due === 'string' ? args.due.trim() : args.due;
+                    if (typeof rawDue === 'number' && Number.isFinite(rawDue)) {
+                        dueAt = Math.trunc(rawDue);
+                    } else if (/^\d{10,13}$/.test(String(rawDue))) {
+                        const n = Number(rawDue);
+                        dueAt = String(rawDue).length <= 10 ? n * 1000 : n;
+                    } else {
+                        const parsed = Date.parse(String(rawDue));
+                        if (!Number.isFinite(parsed)) {
+                            return { error: `Could not parse due date "${args.due}". Use ISO date, Unix ms, or a clear date string.` };
+                        }
+                        dueAt = parsed;
+                    }
+                }
+                try {
+                    const commitment = dailyStore.addCommitment({
+                        what,
+                        dueAt,
+                        source: isDM ? 'dm' : 'discord',
+                        origin: isDM ? 'discord_dm' : 'discord_channel',
+                        sensitivity: 'private',
+                        tainted: trustContext?.tainted ? 1 : 0
+                    });
+                    if (!commitment) return { error: 'DailyStore is unavailable.' };
+                    return {
+                        success: true,
+                        id: commitment.id,
+                        what: commitment.what,
+                        dueAt: commitment.due_at,
+                        status: commitment.status
+                    };
+                } catch (e) {
+                    return { error: e.message };
+                }
+            }
+
+            case 'get_daily_brief': {
+                if (!dailyBriefService) return { error: 'DailyBriefService is not available.' };
+                const payload = await dailyBriefService.buildBriefPayload(Date.now());
+                const embeds = (payload?.embeds || []).map(e => (typeof e?.toJSON === 'function' ? e.toJSON() : e));
+                const embed = embeds[0] || {};
+                return {
+                    success: true,
+                    title: embed.title || 'JARVIS Daily Brief',
+                    description: embed.description || null,
+                    fields: (embed.fields || []).map(f => ({ name: f.name, value: f.value })),
+                    footer: embed.footer?.text || null,
+                    hasActionButtons: Boolean(payload?.components?.length)
+                };
+            }
+
             case 'unlock_tools': {
                 const rawCats = String(args.categories || 'all')
                     .toLowerCase()
@@ -1547,16 +2015,25 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         }
                     }
                 }
+                const withheld = trustContext?.tainted
+                    ? Array.from(unlockedSet).filter(n => TAINT_BLOCKED_TOOLS.has(n))
+                    : [];
+                withheld.forEach(n => unlockedSet.delete(n));
+                const withheldNote = withheld.length > 0
+                    ? ` Withheld because this request has handled untrusted content: ${withheld.join(', ')}.`
+                    : '';
                 const unlockedToolNames = Array.from(unlockedSet);
                 return {
                     success: unlockedToolNames.length > 0,
                     unlockedCategories: rawCats,
                     unlockedTools: unlockedToolNames,
                     message: unlockedToolNames.length > 0
-                        ? `Unlocked tools (${unlockedToolNames.join(', ')}). Proceed to invoke the required tool now.`
-                        : dmLockActive
+                        ? `Unlocked tools (${unlockedToolNames.join(', ')}). Proceed to invoke the required tool now.${withheldNote}`
+                        : withheldNote
+                            ? `No tools unlocked.${withheldNote}`
+                            : dmLockActive
                             ? `Personal Vault & file tools are locked to private DMs only (VAULT_REQUIRE_DM_ONLY=true).`
-                            : `Unknown category "${args.categories}". Valid categories: files, code_edit, discord, memory, web, scheduling, all.`
+                            : `Unknown category "${args.categories}". Valid categories: files, code_edit, discord, memory, web, scheduling, daily, all.`
                 };
             }
 
@@ -1565,6 +2042,14 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
         }
     } catch (err) {
         return { error: err.message };
+    } finally {
+        // Runs on success and failure alike: error text can carry remote content too
+        if (UNTRUSTED_SOURCE_TOOLS.has(name)) {
+            trustContext?.taint(`Read untrusted source via ${name}`);
+        }
+        if (LOCAL_READ_TOOLS.has(name)) {
+            trustContext?.markSensitiveRead();
+        }
     }
 }
 
@@ -1573,6 +2058,7 @@ module.exports = {
     TOOL_CATEGORIES,
     inferToolNamesForQuery,
     getToolsForQuery,
+    isSmallTalk,
     getGroqTools,
     getGeminiTools,
     executeTool

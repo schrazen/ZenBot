@@ -1,12 +1,13 @@
 const fs = require('fs');
 const path = require('path');
-const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags } = require('discord.js');
+const crypto = require('crypto');
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags, AttachmentBuilder } = require('discord.js');
 const { splitMessage } = require('../utils/chunker');
 const lifecycle = require('../utils/lifecycle');
 const logger = require('../utils/logger');
 
 class CommandHandler {
-    constructor({ config, llmManager, memoryManager, channelHistory, ownerAvailability, studyService, botProfileService, workspaceService, selfUpgradeService, reminderService, webSearchService, goalService, automationService, pcBridgeServer, client }) {
+    constructor({ config, llmManager, memoryManager, channelHistory, ownerAvailability, studyService, botProfileService, workspaceService, selfUpgradeService, reminderService, webSearchService, goalService, automationService, pcBridgeServer, dailyStore, notifyService, unansweredService, dailyBriefService, client }) {
         this.config = config;
         this.llmManager = llmManager;
         this.memoryManager = memoryManager;
@@ -21,6 +22,11 @@ class CommandHandler {
         this.goalService = goalService;
         this.automationService = automationService;
         this.pcBridgeServer = pcBridgeServer;
+        this.dailyStore = dailyStore;
+        this.notifyService = notifyService;
+        this.unansweredService = unansweredService;
+        this.dailyBriefService = dailyBriefService;
+        this._recentFileTokens = new Map();
         this.client = client;
     }
 
@@ -305,6 +311,30 @@ class CommandHandler {
             case 'reboot':
                 if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can restart ZenBot.');
                 return await this.cmdLifecycle(message, 'restart', argText);
+            case 'brief':
+            case 'daily':
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can view the daily brief.');
+                return await this.cmdBrief(message);
+            case 'routines':
+            case 'ojt':
+            case 'games':
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can view daily routines.');
+                return await this.cmdRoutines(message, cmd);
+            case 'done':
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can complete routines.');
+                return await this.cmdDoneRoutine(message, args);
+            case 'routine':
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can manage routines.');
+                return await this.cmdRoutine(message, args, argText);
+            case 'vip':
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can manage VIP contacts.');
+                return await this.cmdVip(message, args, argText);
+            case 'unanswered':
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can view unanswered VIP messages.');
+                return await this.cmdUnanswered(message);
+            case 'files':
+                if (!(await this._verifyFileAccessOrReply(message))) return;
+                return await this.cmdFiles(message, argText);
             default:
                 return await message.reply(`Unknown command \`!${cmd}\`. Use \`!help\` to see the full list.`);
         }
@@ -2924,6 +2954,546 @@ class CommandHandler {
     }
 
     // ==========================================
+    // DAILY JARVIS COMMANDS (ZERO-LLM)
+    // ==========================================
+
+    _formatRoutineReset(routine) {
+        const rawHour = Number(routine?.reset_hour ?? routine?.resetHour ?? 4);
+        const rawMinute = Number(routine?.reset_minute ?? routine?.resetMinute ?? 0);
+        const hour = ((Number.isFinite(rawHour) ? rawHour : 4) % 24 + 24) % 24;
+        const minute = ((Number.isFinite(rawMinute) ? rawMinute : 0) % 60 + 60) % 60;
+        return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} PHT`;
+    }
+
+    _isRoutineCompletedToday(routine, nowMs = Date.now()) {
+        try {
+            const { getCycleKey, isActiveDayForCycle } = require('../core/dailyStore');
+            const cycleKey = getCycleKey(routine, nowMs);
+            if (!isActiveDayForCycle(routine, cycleKey)) return false;
+            return routine?.last_completed_cycle === cycleKey;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    async cmdBrief(message) {
+        if (!this.dailyBriefService) {
+            return await message.reply('DailyBriefService is not initialized.');
+        }
+        try {
+            const payload = await this.dailyBriefService.buildBriefPayload(Date.now());
+            return await message.reply({
+                embeds: payload?.embeds || [],
+                components: payload?.components || []
+            });
+        } catch (err) {
+            logger.error(`Failed to build daily brief: ${err.message}`);
+            return await message.reply(`❌ Failed to build daily brief: ${err.message}`);
+        }
+    }
+
+    async cmdRoutines(message, cmd = 'routines') {
+        if (!this.dailyStore) {
+            return await message.reply('DailyStore is not initialized.');
+        }
+        const now = Date.now();
+        let routines = [];
+        let pending = [];
+        try {
+            routines = this.dailyStore.listRoutines({ includeDisabled: true }) || [];
+        } catch (err) {
+            return await message.reply(`❌ Failed to load routines: ${err.message}`);
+        }
+        try {
+            if (typeof this.dailyStore.getPendingRoutinesForNow === 'function') {
+                pending = this.dailyStore.getPendingRoutinesForNow(now) || [];
+            }
+        } catch (e) {
+            pending = [];
+        }
+        if (routines.length === 0) {
+            return await message.reply('No routines configured yet. Add one with `!routine add <id> <name> | <category> | <HH:MM> | <days>`.');
+        }
+
+        const pendingIds = new Set(pending.map(r => r.id));
+        const ordered = [
+            ...routines.filter(r => pendingIds.has(r.id)),
+            ...routines.filter(r => !pendingIds.has(r.id))
+        ];
+        const lines = ordered.map(r => {
+            const streak = Number(r.streak) || 0;
+            const streakText = streak > 0 ? `🔥 ${streak}d streak` : 'no streak yet';
+            const resetText = `reset ${this._formatRoutineReset(r)}`;
+            let status;
+            if (!r.enabled) {
+                status = '⏸️ disabled';
+            } else if (pendingIds.has(r.id)) {
+                const snoozedUntil = Number(r.snoozed_until) || 0;
+                status = snoozedUntil > now
+                    ? `⏰ snoozed until <t:${Math.floor(snoozedUntil / 1000)}:t>`
+                    : '⏳ pending';
+            } else if (this._isRoutineCompletedToday(r, now)) {
+                status = '✅ completed today';
+            } else {
+                status = '➖ not scheduled today';
+            }
+            return `• \`${r.id}\` **${r.name}** (${r.category || 'general'}) — ${status} • ${streakText} • ${resetText}`;
+        });
+
+        const embed = new EmbedBuilder()
+            .setTitle('📋 Daily Routines')
+            .setColor(pending.length > 0 ? 0xf59e0b : 0x22c55e)
+            .setDescription(lines.join('\n').slice(0, 4000))
+            .setFooter({ text: `${pending.length} pending • Use !done <id> or tap a button • All times PHT` })
+            .setTimestamp(now);
+
+        const components = [];
+        const buttonRoutines = ordered.slice(0, 5);
+        for (const r of buttonRoutines) {
+            if (!r.enabled) continue;
+            const labelName = String(r.name || r.id);
+            const doneLabel = `Done: ${labelName}`.slice(0, 80);
+            const row = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`zen_routine_done:${r.id}`)
+                    .setLabel(doneLabel)
+                    .setStyle(ButtonStyle.Success),
+                new ButtonBuilder()
+                    .setCustomId(`zen_routine_snooze:${r.id}`)
+                    .setLabel('Snooze 2h')
+                    .setStyle(ButtonStyle.Secondary)
+            );
+            components.push(row);
+        }
+
+        return await message.reply({
+            embeds: [embed],
+            components: components.slice(0, 5)
+        });
+    }
+
+    async cmdDoneRoutine(message, args = []) {
+        if (!this.dailyStore) {
+            return await message.reply('DailyStore is not initialized.');
+        }
+        const id = String(args[0] || '').trim();
+        if (!id) {
+            return await message.reply('Usage: `!done <routine_id>` (see `!routines` for IDs).');
+        }
+        let routine;
+        try {
+            routine = this.dailyStore.completeRoutine(id);
+        } catch (err) {
+            return await message.reply(`❌ Failed to complete routine: ${err.message}`);
+        }
+        if (!routine) {
+            return await message.reply(`⚠️ Routine \`${id}\` not found. Use \`!routines\` to list IDs.`);
+        }
+        const streak = Number(routine.streak) || 0;
+        return await message.reply(`✅ Completed **${routine.name || id}** — 🔥 **${streak}-day streak**.`);
+    }
+
+    async cmdRoutine(message, args = [], argText = '') {
+        if (!this.dailyStore) {
+            return await message.reply('DailyStore is not initialized.');
+        }
+        const sub = String(args[0] || '').toLowerCase();
+        const usage = (
+            'Usage:\n' +
+            '`!routine add <id> <name> | <category> | <HH:MM> | <days>`\n' +
+            '`!routine toggle <id>`\n' +
+            '`!routine delete <id>`'
+        );
+        if (!sub) return await message.reply(usage);
+
+        if (sub === 'add') {
+            const rest = argText.replace(/^add\s*/i, '').trim();
+            const firstSpace = rest.search(/\s/);
+            const id = (firstSpace === -1 ? rest : rest.slice(0, firstSpace)).trim();
+            const remainder = firstSpace === -1 ? '' : rest.slice(firstSpace + 1).trim();
+            if (!id || !remainder) {
+                return await message.reply(usage);
+            }
+            const parts = remainder.split('|').map(p => p.trim());
+            const name = parts[0] || '';
+            if (!name) return await message.reply('Routine name is required. ' + usage);
+            const category = parts[1] || 'general';
+            const timeText = parts[2] || '04:00';
+            const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(timeText);
+            if (!timeMatch) {
+                return await message.reply('Invalid reset time. Use 24-hour `HH:MM`, e.g. `04:00`.');
+            }
+            const resetHour = Number(timeMatch[1]);
+            const resetMinute = Number(timeMatch[2]);
+            if (resetHour > 23 || resetMinute > 59) {
+                return await message.reply('Invalid reset time. Use 24-hour `HH:MM` between `00:00` and `23:59`.');
+            }
+            const daysOfWeek = parts[3] || '*';
+            try {
+                const routine = this.dailyStore.upsertRoutine({
+                    id,
+                    name,
+                    category,
+                    resetHour,
+                    resetMinute,
+                    daysOfWeek,
+                    timezone: this.config?.ownerTimezone || 'Asia/Manila'
+                });
+                if (!routine) return await message.reply('⚠️ Could not save routine (DailyStore unavailable).');
+                return await message.reply(
+                    `✅ Saved routine **${routine.name}** (\`${routine.id}\`) — category **${routine.category}**, reset **${this._formatRoutineReset(routine)}**, days \`${routine.days_of_week}\`.`
+                );
+            } catch (err) {
+                return await message.reply(`❌ Failed to add routine: ${err.message}`);
+            }
+        }
+
+        if (sub === 'toggle') {
+            const id = String(args[1] || '').trim();
+            if (!id) return await message.reply('Usage: `!routine toggle <id>`');
+            const routine = this.dailyStore.toggleRoutine(id);
+            if (!routine) return await message.reply(`⚠️ Routine \`${id}\` not found.`);
+            return await message.reply(`✅ Routine **${routine.name}** (\`${routine.id}\`) is now **${routine.enabled ? 'enabled' : 'disabled'}**.`);
+        }
+
+        if (sub === 'delete' || sub === 'remove') {
+            const id = String(args[1] || '').trim();
+            if (!id) return await message.reply('Usage: `!routine delete <id>`');
+            const deleted = this.dailyStore.deleteRoutine(id);
+            if (!deleted) return await message.reply(`⚠️ Routine \`${id}\` not found.`);
+            return await message.reply(`🗑️ Deleted routine \`${id}\`.`);
+        }
+
+        return await message.reply(usage);
+    }
+
+    async cmdVip(message, args = []) {
+        if (!this.dailyStore) {
+            return await message.reply('DailyStore is not initialized.');
+        }
+        const sub = String(args[0] || 'list').toLowerCase();
+        const usage = (
+            'Usage:\n' +
+            '`!vip list`\n' +
+            '`!vip add @user [mins]` (or Discord ID/username)\n' +
+            '`!vip add messenger <name> [mins]`\n' +
+            '`!vip remove <id>`'
+        );
+
+        if (sub === 'list') {
+            let contacts = [];
+            try {
+                contacts = this.dailyStore.listVipContacts() || [];
+            } catch (err) {
+                return await message.reply(`❌ Failed to list VIP contacts: ${err.message}`);
+            }
+            if (contacts.length === 0) {
+                return await message.reply('No VIP contacts configured. Add one with `!vip add @user` or `!vip add messenger <name>`.');
+            }
+            const lines = contacts.map(c => {
+                const bits = [`\`${c.id}\` — **${c.name}**`, `(${c.source})`];
+                if (c.discord_user_id) bits.push(`discord:\`${c.discord_user_id}\``);
+                if (c.channel_id) bits.push(`channel:\`${c.channel_id}\``);
+                bits.push(`nudge ${c.nudge_delay_mins ?? 45}m`);
+                return `• ${bits.join(' • ')}`;
+            });
+            const embed = new EmbedBuilder()
+                .setTitle('⭐ VIP Contacts')
+                .setColor(0xf59e0b)
+                .setDescription(lines.join('\n').slice(0, 4000))
+                .setFooter({ text: `${contacts.length} VIP contact(s)` });
+            return await message.reply({ embeds: [embed] });
+        }
+
+        if (sub === 'add') {
+            const rest = args.slice(1);
+            if (rest.length === 0) return await message.reply(usage);
+
+            let delayMins = 45;
+            const parseDelay = (tokens) => {
+                if (tokens.length >= 2 && /^\d+$/.test(tokens[tokens.length - 1])) {
+                    const n = parseInt(tokens[tokens.length - 1], 10);
+                    if (n > 0) {
+                        delayMins = n;
+                        tokens.pop();
+                    }
+                }
+                return tokens;
+            };
+
+            if (rest[0].toLowerCase() === 'messenger') {
+                const tokens = parseDelay(rest.slice(1));
+                const name = tokens.join(' ').trim();
+                if (!name) return await message.reply('Usage: `!vip add messenger <name> [mins]`');
+                try {
+                    const contact = this.dailyStore.upsertVipContact({
+                        name,
+                        source: 'messenger',
+                        nudgeDelayMins: delayMins
+                    });
+                    if (!contact) return await message.reply('⚠️ Could not save VIP contact.');
+                    return await message.reply(`✅ Added VIP **${contact.name}** (\`${contact.id}\`) on **messenger** — nudge after **${contact.nudge_delay_mins}m**.`);
+                } catch (err) {
+                    return await message.reply(`❌ Failed to add VIP contact: ${err.message}`);
+                }
+            }
+
+            const tokens = parseDelay([...rest]);
+            const target = (tokens[0] || '').trim();
+            if (!target) return await message.reply(usage);
+
+            let discordUserId = null;
+            let name = '';
+            let channelId = null;
+
+            const mentionUser =
+                (message.mentions?.users?.first ? message.mentions.users.first() : null) ||
+                (message.mentions?.users?.find ? message.mentions.users.find(() => true) : null);
+
+            const mentionMatch = /^<@!?(\d+)>$/.exec(target);
+            if (mentionMatch) {
+                discordUserId = mentionMatch[1];
+                const mentioned = mentionUser && String(mentionUser.id) === discordUserId ? mentionUser : null;
+                let user = mentioned;
+                if (!user && this.client?.users?.fetch) {
+                    try { user = await this.client.users.fetch(discordUserId); } catch (e) {}
+                }
+                name = tokens.slice(1).join(' ').trim() || user?.username || user?.tag || discordUserId;
+            } else if (/^\d{15,22}$/.test(target)) {
+                discordUserId = target;
+                let user = null;
+                if (this.client?.users?.fetch) {
+                    try { user = await this.client.users.fetch(discordUserId); } catch (e) {}
+                }
+                name = tokens.slice(1).join(' ').trim() || user?.username || user?.tag || discordUserId;
+            } else {
+                name = tokens.join(' ').trim();
+                const lookup = name.replace(/^@/, '').toLowerCase();
+                if (this.client?.users?.cache) {
+                    const cached = this.client.users.cache.find(u =>
+                        String(u?.username || '').toLowerCase() === lookup ||
+                        String(u?.tag || '').toLowerCase() === lookup ||
+                        String(u?.globalName || '').toLowerCase() === lookup
+                    );
+                    if (cached) discordUserId = cached.id;
+                }
+            }
+
+            if (!name && !discordUserId) return await message.reply(usage);
+
+            try {
+                const contact = this.dailyStore.upsertVipContact({
+                    name: name || discordUserId,
+                    source: 'discord',
+                    discordUserId,
+                    channelId,
+                    nudgeDelayMins: delayMins
+                });
+                if (!contact) return await message.reply('⚠️ Could not save VIP contact.');
+                return await message.reply(
+                    `✅ Added VIP **${contact.name}** (\`${contact.id}\`) on **discord**` +
+                    `${contact.discord_user_id ? ` (user \`${contact.discord_user_id}\`)` : ''} — nudge after **${contact.nudge_delay_mins}m**.`
+                );
+            } catch (err) {
+                return await message.reply(`❌ Failed to add VIP contact: ${err.message}`);
+            }
+        }
+
+        if (sub === 'remove' || sub === 'delete') {
+            const id = String(args[1] || '').trim();
+            if (!id) return await message.reply('Usage: `!vip remove <id>`');
+            const removed = this.dailyStore.removeVipContact(id);
+            if (!removed) return await message.reply(`⚠️ VIP contact \`${id}\` not found.`);
+            return await message.reply(`🗑️ Removed VIP contact \`${id}\`.`);
+        }
+
+        return await message.reply(usage);
+    }
+
+    async cmdUnanswered(message) {
+        if (!this.dailyStore) {
+            return await message.reply('DailyStore is not initialized.');
+        }
+        const now = Date.now();
+        let items = [];
+        try {
+            items = this.dailyStore.getPendingUnanswered(now) || [];
+        } catch (err) {
+            return await message.reply(`❌ Failed to load unanswered messages: ${err.message}`);
+        }
+        if (items.length === 0) {
+            return await message.reply('✅ No pending unanswered VIP messages — inbox clear.');
+        }
+
+        const lines = items.slice(0, 15).map(item => {
+            const sender = item.sender_name || item.senderName || 'Unknown';
+            const source = item.source || 'discord';
+            const snippet = String(item.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+            const received = Number(item.received_at || item.receivedAt) || now;
+            return `• \`${item.id}\` — **${sender}** (${source}) <t:${Math.floor(received / 1000)}:R>${snippet ? `\n> ${snippet}` : ''}`;
+        });
+        const extra = items.length > 15 ? `\n…and ${items.length - 15} more` : '';
+
+        const embed = new EmbedBuilder()
+            .setTitle(`⏳ Pending Unanswered VIP Messages (${items.length})`)
+            .setColor(0xf59e0b)
+            .setDescription(lines.join('\n').slice(0, 3800) + extra)
+            .setFooter({ text: 'Reply, mark as replied, snooze 1h, or dismiss' })
+            .setTimestamp(now);
+
+        const components = [];
+        for (const item of items.slice(0, 5)) {
+            if (!item?.id) continue;
+            if (this.unansweredService?.buildNudgeComponents) {
+                components.push(this.unansweredService.buildNudgeComponents(item));
+            } else {
+                components.push(new ActionRowBuilder().addComponents(
+                    new ButtonBuilder()
+                        .setCustomId(`zen_unanswered_done:${item.id}`)
+                        .setLabel('Already Replied')
+                        .setStyle(ButtonStyle.Success),
+                    new ButtonBuilder()
+                        .setCustomId(`zen_unanswered_snooze:${item.id}`)
+                        .setLabel('Snooze 1h')
+                        .setStyle(ButtonStyle.Secondary),
+                    new ButtonBuilder()
+                        .setCustomId(`zen_unanswered_dismiss:${item.id}`)
+                        .setLabel('Dismiss')
+                        .setStyle(ButtonStyle.Danger)
+                ));
+            }
+        }
+
+        return await message.reply({
+            embeds: [embed],
+            components: components.slice(0, 5)
+        });
+    }
+
+    _listRecentVaultFiles(limit = 5) {
+        const vaultDirs = this.workspaceService?.vaultDirs || [];
+        const found = [];
+        let scanned = 0;
+        const scan = (dir, depth) => {
+            if (depth > 2 || scanned >= 500) return;
+            let entries = [];
+            try {
+                entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch (e) {
+                return;
+            }
+            for (const entry of entries) {
+                if (scanned >= 500) return;
+                scanned++;
+                const entryPath = path.join(dir, entry.name);
+                if (this.workspaceService?.isSensitiveFile?.(entryPath)) continue;
+                if (entry.isDirectory()) {
+                    scan(entryPath, depth + 1);
+                } else if (entry.isFile()) {
+                    try {
+                        const stat = fs.statSync(entryPath);
+                        const vaultName = path.basename(dir);
+                        const rel = path.relative(dir, entryPath).replace(/\\/g, '/');
+                        const rootVault = vaultDirs.find(v => {
+                            const r = path.relative(v, entryPath);
+                            return r && !r.startsWith('..') && !path.isAbsolute(r);
+                        });
+                        const displayPath = rootVault
+                            ? `${path.basename(rootVault)}/${path.relative(rootVault, entryPath).replace(/\\/g, '/')}`
+                            : `${vaultName}/${rel}`;
+                        found.push({
+                            name: entry.name,
+                            path: displayPath,
+                            sizeBytes: stat.size,
+                            sizeFormatted: stat.size < 1024 ? `${stat.size} B` : stat.size < 1024 * 1024 ? `${(stat.size / 1024).toFixed(1)} KB` : `${(stat.size / (1024 * 1024)).toFixed(1)} MB`,
+                            sendableToDiscord: stat.size > 0 && stat.size <= 25 * 1024 * 1024,
+                            mtimeMs: stat.mtimeMs || 0
+                        });
+                    } catch (e) {}
+                }
+            }
+        };
+        for (const dir of vaultDirs) scan(dir, 0);
+        found.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
+        return found.slice(0, limit);
+    }
+
+    async cmdFiles(message, argText = '') {
+        const isDM = !message.guild || (typeof message.channel?.isDMBased === 'function' && message.channel.isDMBased());
+        if (!isDM) {
+            return await message.reply('🔒 The Vault File Picker is DM-only. Run `!files [query]` in a direct message with ZenBot.');
+        }
+        if (!this.workspaceService) {
+            return await message.reply('WorkspaceService is not initialized.');
+        }
+
+        const query = String(argText || '').trim();
+        const now = Date.now();
+        for (const [tok, entry] of this._recentFileTokens) {
+            if (!entry || entry.expiresAt <= now) this._recentFileTokens.delete(tok);
+        }
+
+        let matches = [];
+        try {
+            if (query) {
+                const res = await this.workspaceService.findFilesByName(query, 'all', 5);
+                matches = Array.isArray(res?.matches) ? res.matches : (Array.isArray(res) ? res : []);
+            } else {
+                matches = this._listRecentVaultFiles(5);
+                if (matches.length === 0) {
+                    const res = await this.workspaceService.findFilesByName('', 'all', 5);
+                    matches = Array.isArray(res?.matches) ? res.matches : (Array.isArray(res) ? res : []);
+                }
+            }
+        } catch (err) {
+            return await message.reply(`❌ Failed to search files: ${err.message}`);
+        }
+
+        matches = matches.slice(0, 5);
+        if (matches.length === 0) {
+            return await message.reply(query
+                ? `No vault files found matching \`${query}\`.`
+                : 'No recent files found in your Vault folders (Downloads / Documents / Desktop).');
+        }
+
+        const lines = [];
+        const row = new ActionRowBuilder();
+        matches.forEach((match, idx) => {
+            const filePath = match.path || match.filePath || match.name;
+            const name = match.name || path.basename(String(filePath || 'file'));
+            let token = crypto.randomBytes(6).toString('hex');
+            while (this._recentFileTokens.has(token)) token = crypto.randomBytes(6).toString('hex');
+            this._recentFileTokens.set(token, {
+                filePath,
+                name,
+                expiresAt: now + 15 * 60 * 1000
+            });
+
+            const sizeText = match.sizeFormatted || (match.sizeBytes ? `${(match.sizeBytes / 1024).toFixed(1)} KB` : '');
+            const tooBig = match.sendableToDiscord === false || Number(match.sizeBytes) > 25 * 1024 * 1024;
+            lines.push(`${idx + 1}. **${name}** — \`${filePath}\`${sizeText ? ` (${sizeText})` : ''}${tooBig ? ' ⚠️ >25MB' : ''}`);
+            row.addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`zen_file_send:${token}`)
+                    .setLabel(`Send: ${name}`.slice(0, 80))
+                    .setStyle(ButtonStyle.Primary)
+            );
+        });
+
+        const embed = new EmbedBuilder()
+            .setTitle(query ? `📂 Vault Files matching “${query.slice(0, 60)}”` : '📂 Recent Vault Files')
+            .setColor(0x3b82f6)
+            .setDescription(lines.join('\n').slice(0, 3800))
+            .setFooter({ text: 'Tap a button to send straight to DM • 0 LLM tokens • buttons expire in 15 min' })
+            .setTimestamp(now);
+
+        return await message.reply({
+            embeds: [embed],
+            components: [row]
+        });
+    }
+
+    // ==========================================
     // INTERACTIVE BUTTON & MODAL HANDLERS
     // ==========================================
 
@@ -3161,6 +3731,166 @@ class CommandHandler {
                 await interaction.deferReply(ephFlags);
                 await this.automationService.executeAutomation(target);
                 return await interaction.editReply(`▶️ Executed **"${target.name}"** — Status: \`${target.lastStatus || 'done'}\``);
+            }
+
+            if (action === 'zen_routine_done') {
+                if (!this.dailyStore) {
+                    return await interaction.reply({ content: 'DailyStore is not initialized.', flags: MessageFlags.Ephemeral });
+                }
+                const routineId = customId.slice('zen_routine_done:'.length);
+                const routine = this.dailyStore.completeRoutine(routineId);
+                if (!routine) {
+                    return await interaction.reply({ content: `⚠️ Routine \`${routineId}\` not found.`, flags: MessageFlags.Ephemeral });
+                }
+                const streak = Number(routine.streak) || 0;
+                try {
+                    this.notifyService?.recordFeedback?.(interaction.message?.id || routineId, 'routine_done');
+                } catch (e) {}
+                return await interaction.reply({
+                    content: `✅ Completed **${routine.name || routineId}** — 🔥 **${streak}-day streak**.`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (action === 'zen_routine_snooze') {
+                if (!this.dailyStore) {
+                    return await interaction.reply({ content: 'DailyStore is not initialized.', flags: MessageFlags.Ephemeral });
+                }
+                const routineId = customId.slice('zen_routine_snooze:'.length);
+                const routine = this.dailyStore.snoozeRoutine(routineId, 2 * 60 * 60 * 1000);
+                if (!routine) {
+                    return await interaction.reply({ content: `⚠️ Routine \`${routineId}\` not found.`, flags: MessageFlags.Ephemeral });
+                }
+                try {
+                    this.notifyService?.recordFeedback?.(interaction.message?.id || routineId, 'snoozed');
+                } catch (e) {}
+                return await interaction.reply({
+                    content: `⏰ Snoozed **${routine.name || routineId}** for **2 hours**.`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (action === 'zen_unanswered_done' || action === 'zen_unanswered_snooze' || action === 'zen_unanswered_dismiss') {
+                if (!this.dailyStore) {
+                    return await interaction.reply({ content: 'DailyStore is not initialized.', flags: MessageFlags.Ephemeral });
+                }
+                const itemId = customId.slice(`${action}:`.length);
+                if (action === 'zen_unanswered_done') {
+                    const item = this.dailyStore.markUnansweredStatus(itemId, 'replied');
+                    if (!item) {
+                        return await interaction.reply({ content: `⚠️ Unanswered message \`${itemId}\` not found.`, flags: MessageFlags.Ephemeral });
+                    }
+                    try {
+                        this.notifyService?.recordFeedback?.(interaction.message?.id || itemId, 'replied');
+                    } catch (e) {}
+                    return await interaction.reply({
+                        content: `✅ Marked **${item.sender_name || item.senderName || 'message'}** as already replied.`,
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
+                if (action === 'zen_unanswered_snooze') {
+                    const item = this.dailyStore.snoozeUnanswered(itemId, 60 * 60 * 1000);
+                    if (!item) {
+                        return await interaction.reply({ content: `⚠️ Unanswered message \`${itemId}\` not found.`, flags: MessageFlags.Ephemeral });
+                    }
+                    try {
+                        this.notifyService?.recordFeedback?.(interaction.message?.id || itemId, 'snoozed');
+                    } catch (e) {}
+                    return await interaction.reply({
+                        content: `⏰ Snoozed unanswered nudge from **${item.sender_name || item.senderName || 'sender'}** for **1 hour**.`,
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
+                const item = this.dailyStore.markUnansweredStatus(itemId, 'dismissed');
+                if (!item) {
+                    return await interaction.reply({ content: `⚠️ Unanswered message \`${itemId}\` not found.`, flags: MessageFlags.Ephemeral });
+                }
+                try {
+                    this.notifyService?.recordFeedback?.(interaction.message?.id || itemId, 'dismissed');
+                } catch (e) {}
+                return await interaction.reply({
+                    content: `🗑️ Dismissed unanswered message from **${item.sender_name || item.senderName || 'sender'}**.`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (action === 'zen_brief_refresh') {
+                if (!this.dailyBriefService) {
+                    return await interaction.reply({ content: 'DailyBriefService is not initialized.', flags: MessageFlags.Ephemeral });
+                }
+                const payload = await this.dailyBriefService.buildBriefPayload(Date.now());
+                const updatePayload = {
+                    embeds: payload?.embeds || [],
+                    components: payload?.components || []
+                };
+                try {
+                    return await interaction.update(updatePayload);
+                } catch (e) {
+                    return await interaction.reply({ ...updatePayload, flags: MessageFlags.Ephemeral });
+                }
+            }
+
+            if (action === 'zen_file_send') {
+                const isDM = !interaction.guild || (typeof interaction.channel?.isDMBased === 'function' && interaction.channel.isDMBased());
+                if (this.config?.security?.verifyFileAccess) {
+                    const access = this.config.security.verifyFileAccess({
+                        userId: interaction.user?.id,
+                        username: interaction.user?.username,
+                        isDM
+                    });
+                    if (!access.allowed) {
+                        return await interaction.reply({ content: `🔒 **High-Security Vault Lock:** ${access.reason}`, flags: MessageFlags.Ephemeral });
+                    }
+                }
+                if (!isDM) {
+                    return await interaction.reply({ content: '🔒 The Vault File Picker is DM-only.', flags: MessageFlags.Ephemeral });
+                }
+                if (!this.workspaceService) {
+                    return await interaction.reply({ content: 'WorkspaceService is not initialized.', flags: MessageFlags.Ephemeral });
+                }
+                const token = customId.slice('zen_file_send:'.length);
+                const entry = this._recentFileTokens.get(token);
+                if (!entry || entry.expiresAt <= Date.now()) {
+                    if (entry) this._recentFileTokens.delete(token);
+                    return await interaction.reply({ content: '⌛ This file picker button expired. Run `!files` again.', flags: MessageFlags.Ephemeral });
+                }
+
+                let fullPath;
+                try {
+                    fullPath = this.workspaceService.resolveReadPath(entry.filePath);
+                } catch (err) {
+                    return await interaction.reply({ content: `🔒 ${err.message}`, flags: MessageFlags.Ephemeral });
+                }
+                if (!fs.existsSync(fullPath)) {
+                    return await interaction.reply({ content: `⚠️ File not found: \`${entry.filePath}\`.`, flags: MessageFlags.Ephemeral });
+                }
+                const stat = fs.statSync(fullPath);
+                if (!stat.isFile()) {
+                    return await interaction.reply({ content: `⚠️ \`${entry.filePath}\` is not a file.`, flags: MessageFlags.Ephemeral });
+                }
+                const maxBytes = 25 * 1024 * 1024;
+                if (stat.size > maxBytes) {
+                    return await interaction.reply({
+                        content: `⚠️ **${entry.name}** is ${(stat.size / (1024 * 1024)).toFixed(2)} MB, exceeding Discord's 25 MB upload limit.`,
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
+
+                try {
+                    const ownerUser = await this.client.users.fetch(interaction.user.id);
+                    const attachment = new AttachmentBuilder(fullPath, { name: entry.name });
+                    await ownerUser.send({
+                        content: `📎 \`${entry.name}\``,
+                        files: [attachment]
+                    });
+                } catch (err) {
+                    logger.error(`Vault file picker send failed (${entry.filePath}): ${err.message}`);
+                    return await interaction.reply({ content: `❌ Failed to send file: ${err.message}`, flags: MessageFlags.Ephemeral });
+                }
+                return await interaction.reply({
+                    content: `📎 Sent \`${entry.name}\` straight to your DM.`,
+                    flags: MessageFlags.Ephemeral
+                });
             }
 
             if (action === 'zen_send_file') {
