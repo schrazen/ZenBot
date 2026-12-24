@@ -23,6 +23,7 @@ Designed as a personal productivity companion and software engineering portfolio
 - **Discord-Optimized Output**: Formatted specifically for Discord readability. Enforces concise responses, avoids massive walls of text, restricts code examples to focused snippets, and splits messages safely without breaking codeblock syntax.
 - **DM and Multi-Server Flexibility**: Responds directly in private DMs without requiring mentions, and operates across multiple Discord servers when mentioned.
 - **Real-Time Token & Limits Auditing**: Tracks prompt, completion, and total tokens per turn, along with remaining requests and tokens-per-minute (TPM) quotas via live API response headers.
+- **Daily Assistant & Dependable Alerts**: Zero-LLM scheduling for repeating reminders, due commitment alerts, one evening dailies nudge, a catch-up morning brief (08:00–15:59 local time) plus return briefs after laptop sleep or restart, and configurable quiet hours.
 
 ---
 
@@ -123,7 +124,14 @@ GROQ_MODEL=openai/gpt-oss-120b
 
 GEMINI_API_KEY=your_gemini_api_key
 GEMINI_MODEL=gemini-3.1-flash-lite
+
+# Daily Assistant Settings
+OWNER_TIMEZONE=Asia/Manila
+OWNER_QUIET_HOURS=23:00-07:00
+OWNER_ROUTINE_NUDGE_TIME=20:00
 ```
+
+Set `OWNER_QUIET_HOURS=off` to disable quiet hours. `OWNER_ROUTINE_NUDGE_TIME` controls when the evening summary of unfinished daily routines is sent (local time in `OWNER_TIMEZONE`). Critical alerts bypass quiet hours, high-priority commitment alerts ignore quiet hours (while still respecting standby/maintenance), and reminders always fire at the time you chose.
 
 ### 4. Running the Bot
 ```bash
@@ -157,6 +165,11 @@ npm run dev
 | `!tokens [on\|off]` | Toggles in-chat token indicator metadata | `!tokens off` |
 | `!clear` | Clears short-term conversation context for the channel | `!clear` |
 | `!ping` | Tests Discord websocket round-trip latency | `!ping` |
+| `!remind <time> to <task>` | Schedules a one-time or repeating reminder (timezone-safe in `OWNER_TIMEZONE`) | `!remind every weekday at 7:30am to stretch`<br>`!remind every mon, wed and fri at 6pm to work out` |
+| `!reminders` | Lists active reminders (`🔁` marks repeating ones) | `!reminders` |
+| `!commitments` (`!promises`) | Lists open commitments (overdue first) with Done and Snooze buttons for the first 5 | `!commitments` |
+| `!brief` | Shows the deterministic Daily JARVIS brief (also sent automatically as a catch-up morning brief between 08:00 and 15:59, and on return after a 90m+ gap) | `!brief` |
+| `!routines` | Shows daily routines, streaks, and Done / Snooze buttons | `!routines` |
 
 ---
 

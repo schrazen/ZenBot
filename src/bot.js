@@ -20,6 +20,7 @@ const DailyStore = require('./core/dailyStore');
 const NotifyService = require('./core/notifyService');
 const UnansweredService = require('./services/unansweredService');
 const DailyBriefService = require('./services/dailyBriefService');
+const NudgeService = require('./services/nudgeService');
 const { registerSlashCommands } = require('./handlers/slashCommands');
 const lifecycle = require('./utils/lifecycle');
 const { startLocalControl, PIPE_NAMES } = require('./utils/localControl');
@@ -127,6 +128,11 @@ class ZenBot {
             ownerAvailability: this.ownerAvailability,
             client: this.client
         });
+        this.nudgeService = new NudgeService({
+            config: this.config,
+            dailyStore: this.dailyStore,
+            notifyService: this.notifyService
+        });
         this.pcBridgeServer = new PcBridgeServer({
             config: this.config,
             ownerAvailability: this.ownerAvailability,
@@ -213,6 +219,7 @@ class ZenBot {
             this._clearStaleMaintenanceState();
             this.unansweredService.start();
             this.dailyBriefService.start();
+            this.nudgeService.start();
             this._startDeadmanHeartbeat();
 
             if (!this.botProfileService.getProfile().bio) {
@@ -512,6 +519,7 @@ class ZenBot {
         }
         this.unansweredService?.stop();
         this.dailyBriefService?.stop();
+        this.nudgeService?.stop();
         if (this.deadmanTimer) {
             clearInterval(this.deadmanTimer);
             this.deadmanTimer = null;
