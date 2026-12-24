@@ -144,6 +144,8 @@ const resolvedCaptureTokens = (() => {
 const config = {
     // Owner timezone (default PHT / Asia/Manila)
     ownerTimezone: process.env.OWNER_TIMEZONE || 'Asia/Manila',
+    quietHours: process.env.OWNER_QUIET_HOURS || '23:00-07:00',
+    routineNudgeTime: process.env.OWNER_ROUTINE_NUDGE_TIME || '20:00',
 
     // High-Security Owner & Personal Vault Identity Verification
     security: {

@@ -1,44 +1,12 @@
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const logger = require('../utils/logger');
+const { zonedParts, DEFAULT_TIMEZONE } = require('../utils/zonedTime');
 
-const DEFAULT_TIMEZONE = 'Asia/Manila';
 const PASIG_WEATHER_URL = 'https://api.open-meteo.com/v1/forecast?latitude=14.5764&longitude=121.0851&hourly=precipitation_probability&current=temperature_2m,precipitation&timezone=Asia%2FManila';
 const WEATHER_TIMEOUT_MS = 8000;
+const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000;
 const AWAY_IDLE_THRESHOLD_MS = 90 * 60 * 1000;
 const ACTIVE_IDLE_THRESHOLD_MS = 120000;
-
-function getZonedParts(nowMs, timeZone = DEFAULT_TIMEZONE) {
-    const options = {
-        timeZone,
-        hourCycle: 'h23',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit'
-    };
-
-    let formatter;
-    try {
-        formatter = new Intl.DateTimeFormat('en-US', options);
-    } catch (e) {
-        formatter = new Intl.DateTimeFormat('en-US', { ...options, timeZone: DEFAULT_TIMEZONE });
-    }
-
-    const parts = {};
-    for (const { type, value } of formatter.formatToParts(new Date(nowMs))) {
-        if (type !== 'literal') parts[type] = value;
-    }
-
-    return {
-        year: Number(parts.year),
-        month: Number(parts.month),
-        day: Number(parts.day),
-        hour: Number(parts.hour),
-        minute: Number(parts.minute),
-        dateKey: `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`
-    };
-}
 
 function toFiniteNumberOrNull(value) {
     if (value === null || value === undefined || value === '') return null;
@@ -68,6 +36,7 @@ class DailyBriefService {
         this._tickInFlight = false;
         this._wasAwaySince = null;
         this._lastIdleMs = null;
+        this._weatherCache = null;
     }
 
     /**
@@ -75,6 +44,16 @@ class DailyBriefService {
      * sensor snapshot into dailyStore.sensor_state. Fails gracefully.
      */
     async fetchPasigWeather(nowMs = Date.now()) {
+        if (
+            this._weatherCache &&
+            this._weatherCache.result?.ok === true &&
+            Number.isFinite(this._weatherCache.fetchedAt) &&
+            nowMs >= this._weatherCache.fetchedAt &&
+            (nowMs - this._weatherCache.fetchedAt) < WEATHER_CACHE_TTL_MS
+        ) {
+            return this._weatherCache.result;
+        }
+
         let controller = null;
         let timeoutHandle = null;
         try {
@@ -114,8 +93,8 @@ class DailyBriefService {
                 const found = times.findIndex(t => String(t).slice(0, 13) === currentTime);
                 if (found >= 0) startIdx = found;
             } else if (times.length > 0) {
-                // Asia/Manila is UTC+8 year-round
-                const approxLocalHour = new Date(nowMs + 8 * 60 * 60 * 1000).toISOString().slice(0, 13);
+                const pasigParts = zonedParts(nowMs, DEFAULT_TIMEZONE);
+                const approxLocalHour = `${pasigParts.dateKey}T${String(pasigParts.hour).padStart(2, '0')}`;
                 const found = times.findIndex(t => String(t).slice(0, 13) === approxLocalHour);
                 if (found >= 0) startIdx = found;
             }
@@ -133,29 +112,40 @@ class DailyBriefService {
                 : 'rain chance n/a';
             const summary = `Pasig: ${tempText}, ${rainNowText}, ${chanceText}.`;
 
+            const weatherPayload = {
+                ok: true,
+                tempC,
+                currentPrecipMm,
+                maxRainProb6h,
+                summary,
+                fetchedAt: nowMs
+            };
+
             try {
                 await this.dailyStore?.updateSensorState?.('open_meteo_pasig', {
-                    ok: true,
-                    tempC,
-                    currentPrecipMm,
-                    maxRainProb6h,
-                    summary,
-                    fetchedAt: nowMs,
-                    updatedAt: nowMs
+                    lastRunAt: nowMs,
+                    lastSuccessAt: nowMs,
+                    lastError: null,
+                    lastValue: weatherPayload
                 });
             } catch (err) {
                 logger.warn(`DailyBriefService: updateSensorState failed: ${err.message}`);
             }
 
-            return { ok: true, tempC, currentPrecipMm, maxRainProb6h, summary };
+            const result = { ok: true, tempC, currentPrecipMm, maxRainProb6h, summary };
+            this._weatherCache = { fetchedAt: nowMs, result };
+            return result;
         } catch (err) {
             let previous = null;
             try {
                 const state = await this.dailyStore?.getSensorState?.('open_meteo_pasig');
                 if (state && typeof state === 'object') {
-                    if (typeof state.value === 'string') {
-                        try { previous = JSON.parse(state.value); } catch (e) { previous = state; }
-                    } else {
+                    const rawValue = state.last_value ?? state.lastValue ?? state.value;
+                    if (typeof rawValue === 'string') {
+                        try { previous = JSON.parse(rawValue); } catch (e) { previous = null; }
+                    } else if (rawValue && typeof rawValue === 'object') {
+                        previous = rawValue;
+                    } else if (state.tempC !== undefined) {
                         previous = state;
                     }
                 }
@@ -164,19 +154,14 @@ class DailyBriefService {
             const fallbackTemp = toFiniteNumberOrNull(previous?.tempC);
             const fallbackPrecip = toFiniteNumberOrNull(previous?.currentPrecipMm);
             const fallbackMaxProb = toFiniteNumberOrNull(previous?.maxRainProb6h);
-            const summary = previous?.tempC !== undefined && previous?.tempC !== null
-                ? `Pasig weather unavailable right now (last known: ${previous.tempC}°C${previous.summary ? ` — ${previous.summary}` : ''}).`
+            const summary = fallbackTemp !== null
+                ? `Pasig weather unavailable right now (last known: ${fallbackTemp}°C${previous.summary ? ` — ${previous.summary}` : ''}).`
                 : 'Pasig weather unavailable right now.';
 
             try {
                 await this.dailyStore?.updateSensorState?.('open_meteo_pasig', {
-                    ok: false,
-                    tempC: fallbackTemp,
-                    currentPrecipMm: fallbackPrecip,
-                    maxRainProb6h: fallbackMaxProb,
-                    summary,
-                    error: err.message,
-                    updatedAt: nowMs
+                    lastRunAt: nowMs,
+                    lastError: err.message
                 });
             } catch (e) {}
 
@@ -263,15 +248,26 @@ class DailyBriefService {
 
         // 3. Open commitments & reminders
         const combinedItems = [];
-        for (const c of commitmentList) {
-            const text = c.title || c.description || c.content || c.text || String(c.id || 'Commitment');
-            const due = c.due_at || c.dueAt || c.due || null;
-            let dueText = '';
-            if (due) {
-                const dueMs = typeof due === 'number' ? due : Date.parse(due);
-                if (Number.isFinite(dueMs)) dueText = ` (due <t:${Math.floor(dueMs / 1000)}:R>)`;
-            }
-            combinedItems.push(`• 📌 ${truncate(text, 80)}${dueText}`);
+        const annotatedCommitments = commitmentList.map((c, idx) => {
+            const due = c.due_at ?? c.dueAt ?? c.due ?? null;
+            const dueMs = due !== null && due !== undefined && due !== ''
+                ? (typeof due === 'number' ? due : Date.parse(due))
+                : NaN;
+            const hasDue = Number.isFinite(dueMs);
+            const isOverdue = hasDue && dueMs < nowMs;
+            return { c, idx, dueMs, hasDue, isOverdue };
+        });
+        annotatedCommitments.sort((a, b) => {
+            if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
+            if (a.hasDue && b.hasDue && a.dueMs !== b.dueMs) return a.dueMs - b.dueMs;
+            if (a.hasDue !== b.hasDue) return a.hasDue ? -1 : 1;
+            return a.idx - b.idx;
+        });
+        for (const { c, dueMs, hasDue, isOverdue } of annotatedCommitments) {
+            const text = c.what || c.title || c.description || c.content || c.text || String(c.id || 'Commitment');
+            const dueText = hasDue ? ` (due <t:${Math.floor(dueMs / 1000)}:R>)` : '';
+            const icon = isOverdue ? '⚠️' : '📌';
+            combinedItems.push(`• ${icon} ${truncate(text, 80)}${dueText}`);
         }
         for (const r of reminderList) {
             const text = r.task || r.title || r.text || 'Reminder';
@@ -355,7 +351,8 @@ class DailyBriefService {
 
     /**
      * Periodic scheduler:
-     *  - 08:00 local morning brief (deduped once per local day).
+     *  - 08:00–15:59 local catch-up morning brief (deduped once per local day).
+     *  - Return brief after >= 90m heartbeat gap (unless cloud, first heartbeat, or morning brief sent this tick).
      *  - Return-from-idle brief after >= 90m away once active input resumes (deduped per 4h bucket).
      */
     async tick(nowMs = Date.now()) {
@@ -364,20 +361,57 @@ class DailyBriefService {
         const results = [];
 
         try {
-            const parts = getZonedParts(nowMs, this.timezone);
+            const parts = zonedParts(nowMs, this.timezone);
 
-            // 1. Morning brief at 08:00 local time (08:00–08:59 window; dedupe key once per day).
-            if (parts.hour === 8) {
+            let prevHeartbeatAt = null;
+            try {
+                const heartbeat = await this.dailyStore?.getSensorState?.('bot_heartbeat');
+                prevHeartbeatAt = toFiniteNumberOrNull(heartbeat?.last_run_at ?? heartbeat?.lastRunAt);
+                await this.dailyStore?.updateSensorState?.('bot_heartbeat', { lastRunAt: nowMs });
+            } catch (err) {
+                logger.warn(`DailyBriefService: heartbeat update failed: ${err.message}`);
+            }
+
+            // 1. Morning brief (08:00–15:59 local time; catch-up on first eligible tick of the day).
+            let morningSentThisTick = false;
+            if (parts.hour >= 8 && parts.hour <= 15) {
                 const dedupeKey = `brief:morning:${parts.dateKey}`;
-                try {
-                    const result = await this.sendBrief({ trigger: 'morning', dedupeKey, nowMs });
-                    results.push({ type: 'morning', result });
-                } catch (err) {
-                    logger.warn(`DailyBriefService: morning brief failed: ${err.message}`);
+                const alreadySent = Boolean(await this.dailyStore?.hasDelivery?.(dedupeKey));
+                const holdReason = this.notifyService?.getHoldReason?.('normal', nowMs);
+                if (!alreadySent && !holdReason) {
+                    try {
+                        const result = await this.sendBrief({ trigger: 'morning', dedupeKey, nowMs });
+                        results.push({ type: 'morning', result });
+                        if (result?.sent) morningSentThisTick = true;
+                    } catch (err) {
+                        logger.warn(`DailyBriefService: morning brief failed: ${err.message}`);
+                    }
                 }
             }
 
-            // 2. Return-from-idle brief.
+            // 2. Return brief from >= 90m heartbeat gap (laptop off/asleep).
+            const isCloud = Boolean(this.config?.deployment?.isCloud);
+            if (
+                !isCloud &&
+                !morningSentThisTick &&
+                prevHeartbeatAt !== null &&
+                (nowMs - prevHeartbeatAt) >= AWAY_IDLE_THRESHOLD_MS
+            ) {
+                const localBucket = Math.floor(parts.hour / 4);
+                const dedupeKey = `brief:return:${parts.dateKey}:${localBucket}`;
+                const alreadySent = Boolean(await this.dailyStore?.hasDelivery?.(dedupeKey));
+                const holdReason = this.notifyService?.getHoldReason?.('normal', nowMs);
+                if (!alreadySent && !holdReason) {
+                    try {
+                        const result = await this.sendBrief({ trigger: 'return', dedupeKey, nowMs });
+                        results.push({ type: 'return', bucket: localBucket, result });
+                    } catch (err) {
+                        logger.warn(`DailyBriefService: return brief failed: ${err.message}`);
+                    }
+                }
+            }
+
+            // 3. Return-from-idle brief.
             const hw = this.ownerAvailability?.hardwareState;
             const idleRaw = hw ? Number(hw.idleMs) : NaN;
             if (Number.isFinite(idleRaw) && idleRaw >= 0) {
@@ -394,11 +428,15 @@ class DailyBriefService {
                             // 4-hour bucket in local wall-clock time (00-03, 04-07, ...).
                             const localBucket = Math.floor(parts.hour / 4);
                             const dedupeKey = `brief:return:${parts.dateKey}:${localBucket}`;
-                            try {
-                                const result = await this.sendBrief({ trigger: 'return', dedupeKey, nowMs });
-                                results.push({ type: 'return', bucket: localBucket, result });
-                            } catch (err) {
-                                logger.warn(`DailyBriefService: return brief failed: ${err.message}`);
+                            const alreadySent = Boolean(await this.dailyStore?.hasDelivery?.(dedupeKey));
+                            const holdReason = this.notifyService?.getHoldReason?.('normal', nowMs);
+                            if (!alreadySent && !holdReason) {
+                                try {
+                                    const result = await this.sendBrief({ trigger: 'return', dedupeKey, nowMs });
+                                    results.push({ type: 'return', bucket: localBucket, result });
+                                } catch (err) {
+                                    logger.warn(`DailyBriefService: return brief failed: ${err.message}`);
+                                }
                             }
                         }
                     }
