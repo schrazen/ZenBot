@@ -291,6 +291,7 @@ class DailyStore {
                     sensitivity TEXT NOT NULL DEFAULT 'private',
                     tainted INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'open',
+                    snoozed_until INTEGER DEFAULT 0,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
@@ -321,14 +322,7 @@ class DailyStore {
                 CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments(status);
                 CREATE INDEX IF NOT EXISTS idx_deliveries_category ON deliveries(category);
             `);
-            // Migration guard for existing DBs created before message_id existed
-            try {
-                const cols = this.db.prepare('PRAGMA table_info(deliveries)').all();
-                if (!cols.some(c => c.name === 'message_id')) {
-                    this.db.exec('ALTER TABLE deliveries ADD COLUMN message_id TEXT');
-                }
-                this.db.exec('CREATE INDEX IF NOT EXISTS idx_deliveries_message_id ON deliveries(message_id)');
-            } catch (e) {}
+            this._migrate();
             this.ready = true;
         } catch (err) {
             logger.warn(`DailyStore unavailable: ${err.message}`);
@@ -342,6 +336,24 @@ class DailyStore {
 
     isReady() {
         return Boolean(this.ready && this.db);
+    }
+
+    _migrate() {
+        if (!this.db) return;
+        try {
+            const deliveryCols = this.db.prepare('PRAGMA table_info(deliveries)').all();
+            if (!deliveryCols.some(c => c.name === 'message_id')) {
+                this.db.exec('ALTER TABLE deliveries ADD COLUMN message_id TEXT');
+            }
+            this.db.exec('CREATE INDEX IF NOT EXISTS idx_deliveries_message_id ON deliveries(message_id)');
+        } catch (e) {}
+
+        try {
+            const commitmentCols = this.db.prepare('PRAGMA table_info(commitments)').all();
+            if (!commitmentCols.some(c => c.name === 'snoozed_until')) {
+                this.db.exec('ALTER TABLE commitments ADD COLUMN snoozed_until INTEGER DEFAULT 0');
+            }
+        } catch (e) {}
     }
 
     _getRoutine(id) {
@@ -889,6 +901,40 @@ class DailyStore {
         return this._getCommitment(id);
     }
 
+    snoozeCommitment(id, durationMs, nowMs = Date.now()) {
+        if (!this.isReady() || !id) return null;
+        const existing = this._getCommitment(id);
+        if (!existing || existing.status !== 'open') return null;
+        const until = Number(nowMs) + Number(durationMs || 0);
+        this.db.prepare('UPDATE commitments SET snoozed_until = ?, updated_at = ? WHERE id = ?').run(until, nowMs, id);
+        return this._getCommitment(id);
+    }
+
+    cancelCommitment(id, nowMs = Date.now()) {
+        if (!this.isReady() || !id) return null;
+        const existing = this._getCommitment(id);
+        if (!existing || existing.status !== 'open') return null;
+        this.db.prepare("UPDATE commitments SET status = 'cancelled', updated_at = ? WHERE id = ?").run(nowMs, id);
+        return this._getCommitment(id);
+    }
+
+    findOpenCommitment(query) {
+        if (!this.isReady() || query === undefined || query === null) return null;
+        const q = String(query).trim();
+        if (!q) return null;
+
+        const exact = this.db.prepare("SELECT * FROM commitments WHERE id = ? AND status = 'open'").get(q);
+        if (exact) return exact;
+
+        const escaped = q.toLowerCase().replace(/[\\%_]/g, ch => `\\${ch}`);
+        const pattern = `%${escaped}%`;
+        const rows = this.db.prepare(
+            "SELECT * FROM commitments WHERE status = 'open' AND LOWER(what) LIKE ? ESCAPE '\\'"
+        ).all(pattern);
+        if (rows.length === 1) return rows[0];
+        return null;
+    }
+
     recordDeliveryOnce(dedupeKey, category, targetId = null, nowMs = Date.now()) {
         if (!this.isReady()) return { inserted: false, id: null };
         const id = generateId('delivery');
@@ -903,6 +949,12 @@ class DailyStore {
 
         const existing = this.db.prepare('SELECT id FROM deliveries WHERE dedupe_key = ?').get(String(dedupeKey));
         return { inserted: false, id: existing?.id ?? null };
+    }
+
+    hasDelivery(dedupeKey) {
+        if (!this.isReady() || dedupeKey === undefined || dedupeKey === null) return false;
+        const row = this.db.prepare('SELECT 1 FROM deliveries WHERE dedupe_key = ?').get(String(dedupeKey));
+        return Boolean(row);
     }
 
     recordDeliveryFeedback(idOrKey, action, nowMs = Date.now()) {

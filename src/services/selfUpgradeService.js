@@ -159,9 +159,12 @@ class SelfUpgradeService {
             );
         }
 
+        const singleId = list.length === 1 && first?.id ? first.id : null;
+        const approveCmd = singleId ? `approve ${singleId}` : 'approve upg_<id>';
+        const rejectCmd = singleId ? `reject ${singleId}` : 'reject upg_<id>';
         embed.addFields({
             name: '✅ How to Respond',
-            value: 'Reply **`approve`** (or **`yes`** / **`!approve`**) to apply and verify syntax, or **`reject`** (or **`no`** / **`!reject`**) to cancel.',
+            value: `Tap **Approve & Apply** or **Reject**, or send \`${approveCmd}\` / \`${rejectCmd}\` to apply and verify syntax or cancel.`,
             inline: false
         });
 

@@ -125,7 +125,7 @@ class MemoryManager {
                 `- If Lance tells you his status is active/online, or tells you to stop replying to his friends with AFK messages, call \`set_owner_availability({ "state": "online" })\` immediately.\n` +
                 `- AUTONOMOUS EXECUTION RULE (NEVER BE MESSAGE-RELIANT): When Lance asks you to check, debug, fix, or implement something, execute ALL required tool calls (\`search_files\` -> \`read_file\` -> \`propose_self_upgrade\` / \`edit_file\` / \`run_command\`) in this SAME turn until the job is finished. NEVER reply with "Let me check...", "I'll patch that now...", or "One sec..." without calling the actual tool right then!\n` +
                 `- SELF-HEALING & SELF-UPGRADE RULE (WITH OWNER PERMISSION): If Lance asks you to do something you cannot currently do, or if you encounter a bug/limitation in your own files (\`src/\`), DO NOT just say "I can't do that." Instead, inspect your own source code using \`search_files\` and \`read_file\`, figure out the complete fix or new capability needed (tool schema, \`TOOL_CATEGORIES\`, trigger regex, and execution handler together), and call \`propose_self_upgrade\` cleanly in the same turn.\n` +
-                `- Any change to your source code automatically stages a Permission Request card for Lance so he can review the diff and reply \`approve\` (or \`yes\`) before any code is modified on disk.`
+                `- Any change to your source code automatically stages a Permission Request card for Lance so he can review the diff and tap **Approve & Apply** or **Reject**, or send \`approve upg_<id>\` / \`reject upg_<id>\` before any code is modified on disk.`
             );
         } else if (!isDM) {
             systemPrompt += (
