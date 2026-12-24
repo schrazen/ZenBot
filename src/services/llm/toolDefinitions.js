@@ -43,7 +43,8 @@ const OWNER_ONLY_TOOLS = new Set([
     'manage_daily_routine',
     'manage_vip_contact',
     'manage_unanswered',
-    'add_commitment'
+    'add_commitment',
+    'manage_commitment'
 ]);
 
 const VAULT_PROXY_TOOLS = new Set([
@@ -127,7 +128,7 @@ const toolSpecs = [
     },
     {
         name: 'propose_self_upgrade',
-        description: 'Propose a code fix or new capability upgrade to ZenBot\'s own codebase when you encounter a bug, limitation, or missing feature. When adding a new tool, include the tool spec, TOOL_CATEGORIES entry, trigger keywords, and executeTool handler cleanly together. Stages the change and asks Lance for permission ("approve" / "reject") before modifying disk.',
+        description: 'Propose a code fix or new capability upgrade to ZenBot\'s own codebase when you encounter a bug, limitation, or missing feature. When adding a new tool, include the tool spec, TOOL_CATEGORIES entry, trigger keywords, and executeTool handler cleanly together. Stages the change and asks Lance to tap the approve button or send "approve <proposal id>" before modifying disk.',
         parameters: {
             type: 'object',
             properties: {
@@ -512,7 +513,7 @@ const toolSpecs = [
     },
     {
         name: 'set_reminder',
-        description: 'Schedule a future task reminder or alarm for Lance (e.g. "in 30 mins", "in 2 hours", "tomorrow at 9am", "at 8:30pm"). Sends a Discord alert when due.',
+        description: 'Schedule a future task reminder or repeating alarm for Lance (e.g. "in 30 mins", "in 2 hours", "tomorrow at 9am", "at 8:30pm", "every weekday at 8am", "every day at 7pm"). Sends a Discord alert when due.',
         parameters: {
             type: 'object',
             properties: {
@@ -522,7 +523,7 @@ const toolSpecs = [
                 },
                 timeString: {
                     type: 'string',
-                    description: 'When to remind Lance, e.g. "in 30 mins", "in 2h", "tomorrow at 8am", "at 5:30pm".'
+                    description: 'When to remind Lance, e.g. "in 30 mins", "in 2h", "tomorrow at 8am", "at 5:30pm", "every weekday at 8am", or "every day at 7pm".'
                 }
             },
             required: ['task', 'timeString']
@@ -719,6 +720,28 @@ const toolSpecs = [
         }
     },
     {
+        name: 'manage_commitment',
+        description: 'List, mark done, snooze, or cancel Lance\'s open commitments/promises. Use query with a commitment ID or words from its text.',
+        parameters: {
+            type: 'object',
+            properties: {
+                action: {
+                    type: 'string',
+                    description: 'Action: "list" | "done" | "snooze" | "cancel".'
+                },
+                query: {
+                    type: 'string',
+                    description: 'Commitment ID or words from the commitment text (for done/snooze/cancel).'
+                },
+                snoozeHours: {
+                    type: 'number',
+                    description: 'Hours to snooze (for snooze, default 1).'
+                }
+            },
+            required: ['action']
+        }
+    },
+    {
         name: 'get_daily_brief',
         description: 'Get the deterministic zero-LLM Daily JARVIS brief: unanswered VIPs, pending dailies/routines, commitments/reminders, and Pasig weather.',
         parameters: {
@@ -750,7 +773,7 @@ const TOOL_CATEGORIES = {
     memory: ['remember_fact', 'save_preference', 'search_memory', 'set_persona_mode', 'update_project_task'],
     web: ['web_search', 'fetch_web_page'],
     scheduling: ['set_reminder', 'list_reminders', 'delete_reminder', 'schedule_automation', 'list_automations', 'delete_automation'],
-    daily: ['manage_daily_routine', 'manage_vip_contact', 'manage_unanswered', 'add_commitment', 'get_daily_brief']
+    daily: ['manage_daily_routine', 'manage_vip_contact', 'manage_unanswered', 'add_commitment', 'manage_commitment', 'get_daily_brief']
 };
 
 // Greetings, mic checks and "stop": a message made only of these words asks for no action.
@@ -1139,7 +1162,7 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         status: 'pending_owner_approval',
                         proposalId: proposal.id,
                         filePath: proposal.filePath,
-                        message: `Staged self-upgrade proposal [${proposal.id}] for "${proposal.filePath}". Explain the change to Lance and ask him to reply "approve" (or "yes") to apply it.`
+                        message: `Staged self-upgrade proposal [${proposal.id}] for "${proposal.filePath}". Explain the change to Lance and ask him to tap the Approve button or send "approve ${proposal.id}" in DM to apply it.`
                     };
                 }
                 return await workspaceService.writeFile(args.filePath, args.content);
@@ -1161,7 +1184,7 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         status: 'pending_owner_approval',
                         proposalId: proposal.id,
                         filePath: proposal.filePath,
-                        message: `Staged self-upgrade proposal [${proposal.id}] for "${proposal.filePath}". Explain the fix/upgrade to Lance and ask him to reply "approve" (or "yes") to apply it.`
+                        message: `Staged self-upgrade proposal [${proposal.id}] for "${proposal.filePath}". Explain the fix/upgrade to Lance and ask him to tap the Approve button or send "approve ${proposal.id}" in DM to apply it.`
                     };
                 }
                 return await workspaceService.editFile(args.filePath, args.targetContent, args.replacementContent);
@@ -1184,7 +1207,7 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                     proposalId: proposal.id,
                     filePath: proposal.filePath,
                     reason: proposal.reason,
-                    message: `Staged self-upgrade proposal [${proposal.id}] for "${proposal.filePath}". A permission request card will be shown to Lance so he can reply "approve" or "reject".`
+                    message: `Staged self-upgrade proposal [${proposal.id}] for "${proposal.filePath}". A permission request card will be shown to Lance; he can tap the Approve button or send "approve ${proposal.id}" in DM.`
                 };
             }
 
@@ -1654,7 +1677,7 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                 if (!reminderService) return { error: 'ReminderService is not available.' };
                 const parsed = reminderService.parseNaturalTime(args.timeString);
                 if (!parsed) {
-                    return { error: `Could not understand time format: "${args.timeString}". Try "in 30 mins", "in 2h", "tomorrow at 9am", or "at 5pm".` };
+                    return { error: `Could not understand time format: "${args.timeString}". Try "in 30 mins", "in 2h", "tomorrow at 9am", "at 5pm", or a repeating rule like "every weekday at 8am" / "every day at 8am".` };
                 }
                 const rem = reminderService.addReminder({
                     userId,
@@ -1662,13 +1685,15 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                     isDM,
                     task: args.task,
                     dueAt: parsed.timestamp,
-                    dueTimeStr: parsed.formatted
+                    dueTimeStr: parsed.formatted,
+                    repeat: parsed.repeat || null
                 });
                 return {
                     success: true,
                     reminderId: rem.id,
                     task: rem.task,
-                    scheduledFor: rem.dueTimeStr
+                    scheduledFor: rem.dueTimeStr,
+                    repeats: rem.repeat ? reminderService.describeRepeat(rem.repeat) : null
                 };
             }
 
@@ -1681,7 +1706,8 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         index: i + 1,
                         id: r.id,
                         task: r.task,
-                        dueAt: r.dueTimeStr
+                        dueAt: r.dueTimeStr,
+                        repeats: r.repeat ? reminderService.describeRepeat(r.repeat) : null
                     }))
                 };
             }
@@ -1945,11 +1971,22 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                         const n = Number(rawDue);
                         dueAt = String(rawDue).length <= 10 ? n * 1000 : n;
                     } else {
-                        const parsed = Date.parse(String(rawDue));
-                        if (!Number.isFinite(parsed)) {
-                            return { error: `Could not parse due date "${args.due}". Use ISO date, Unix ms, or a clear date string.` };
+                        let natural = null;
+                        if (reminderService && typeof reminderService.parseNaturalTime === 'function') {
+                            natural = reminderService.parseNaturalTime(String(rawDue));
                         }
-                        dueAt = parsed;
+                        if (natural) {
+                            if (natural.repeat) {
+                                return { error: `Commitments cannot repeat. Use set_reminder instead for repeating rules like "${args.due}".` };
+                            }
+                            dueAt = natural.timestamp;
+                        } else {
+                            const parsed = Date.parse(String(rawDue));
+                            if (!Number.isFinite(parsed)) {
+                                return { error: `Could not parse due date "${args.due}". Use ISO date, Unix ms, or a natural date like "tomorrow at 5pm".` };
+                            }
+                            dueAt = parsed;
+                        }
                     }
                 }
                 try {
@@ -1972,6 +2009,56 @@ async function executeTool(name, rawArgs, { config, workspaceService, reminderSe
                 } catch (e) {
                     return { error: e.message };
                 }
+            }
+
+            case 'manage_commitment': {
+                if (!dailyStore) return { error: 'DailyStore is not available.' };
+                const action = String(args.action || 'list').toLowerCase().trim();
+                const openCommitments = () => (dailyStore.listOpenCommitments() || []).map(c => ({
+                    id: c.id,
+                    what: c.what,
+                    dueAt: c.due_at || null,
+                    snoozedUntil: Number(c.snoozed_until) || 0,
+                    status: c.status
+                }));
+                if (action === 'list') {
+                    const commitments = openCommitments();
+                    return { success: true, count: commitments.length, commitments };
+                }
+                if (action !== 'done' && action !== 'snooze' && action !== 'cancel') {
+                    return { error: `Unknown manage_commitment action "${args.action}". Use list, done, snooze, or cancel.` };
+                }
+                const query = args.query === undefined || args.query === null ? '' : String(args.query).trim();
+                const match = query ? dailyStore.findOpenCommitment(query) : null;
+                if (!match) {
+                    const commitments = openCommitments();
+                    return {
+                        success: false,
+                        error: `No single open commitment matches "${query}". Ask Lance which one he means.`,
+                        commitments
+                    };
+                }
+                if (action === 'done') {
+                    const row = dailyStore.completeCommitment(match.id);
+                    if (!row) return { error: `Commitment "${match.id}" could not be marked done.` };
+                    return { success: true, id: row.id, what: row.what, status: row.status };
+                }
+                if (action === 'snooze') {
+                    const rawHours = Number(args.snoozeHours);
+                    const hours = Number.isFinite(rawHours) && rawHours > 0 ? rawHours : 1;
+                    const row = dailyStore.snoozeCommitment(match.id, hours * 60 * 60 * 1000);
+                    if (!row) return { error: `Commitment "${match.id}" could not be snoozed.` };
+                    return {
+                        success: true,
+                        id: row.id,
+                        what: row.what,
+                        snoozedHours: hours,
+                        snoozedUntil: row.snoozed_until
+                    };
+                }
+                const row = dailyStore.cancelCommitment(match.id);
+                if (!row) return { error: `Commitment "${match.id}" could not be cancelled.` };
+                return { success: true, id: row.id, what: row.what, status: row.status };
             }
 
             case 'get_daily_brief': {

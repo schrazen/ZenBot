@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags, AttachmentBuilder } = require('discord.js');
 const { splitMessage } = require('../utils/chunker');
 const lifecycle = require('../utils/lifecycle');
+const { zonedParts } = require('../utils/zonedTime');
 const logger = require('../utils/logger');
 
 class CommandHandler {
@@ -204,6 +205,10 @@ class CommandHandler {
             case 'reminders':
             case 'alarms':
                 return await this.cmdListReminders(message);
+            case 'commitments':
+            case 'promises':
+                if (!this.isOwner(message)) return await message.reply('Only Lance (bot owner) can view commitments.');
+                return await this.cmdCommitments(message);
             case 'delremind':
             case 'delreminder':
             case 'cancelreminder':
@@ -424,9 +429,10 @@ class CommandHandler {
                 {
                     name: 'Reminders & Life Cadence',
                     value: (
-                        '`!remind <time> to <task>` — Schedule a reminder (e.g. `!remind in 30m to check database`, `!remind tomorrow at 8am to submit form`)\n' +
+                        '`!remind <time> to <task>` — Schedule a reminder (e.g. `!remind in 30m to check database`, `!remind every weekday at 8am to stretch`)\n' +
                         '`!reminders` — List active upcoming reminders\n' +
-                        '`!delremind <id|index>` — Cancel or delete a reminder'
+                        '`!delremind <id|index>` — Cancel or delete a reminder\n' +
+                        '`!commitments` / `!promises` — List open commitments and mark them done or snoozed'
                     )
                 },
                 {
@@ -2197,7 +2203,17 @@ class CommandHandler {
     // REMINDER & LIFE CADENCE COMMANDS
     // ==========================================
 
-    async cmdRemind(message, argText) {
+    _formatOwnerDateTime(ms) {
+        const timezone = this.config?.ownerTimezone || 'Asia/Manila';
+        const parts = zonedParts(Number(ms), timezone);
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const hour12 = parts.hour % 12 || 12;
+        const suffix = parts.hour >= 12 ? 'PM' : 'AM';
+        const clock = `${hour12}:${String(parts.minute).padStart(2, '0')} ${suffix}`;
+        return `${months[parts.month - 1]} ${parts.day}, ${clock}`;
+    }
+
+    async cmdRemind(message, argText, nowMs = Date.now()) {
         if (!this.reminderService) {
             return await message.reply('ReminderService is not initialized.');
         }
@@ -2209,11 +2225,13 @@ class CommandHandler {
                 `• \`!remind in 2h to review code\`\n` +
                 `• \`!remind tomorrow at 9am to submit clearance\`\n` +
                 `• \`!remind at 5:30pm to walk dogs\`\n` +
+                `• \`!remind every weekday at 8am to stretch\`\n` +
+                `• \`!remind every weekend at 9am to clean room\`\n` +
                 `*(Or just say "Zen, remind me in 10m to stretch" in DM!)*`
             );
         }
 
-        const parsed = this.reminderService.parseNaturalInput(argText);
+        const parsed = this.reminderService.parseNaturalInput(argText, nowMs);
         if (!parsed) {
             return await message.reply(`Could not understand the time expression in: "${argText}".\nTry format: \`!remind <time> to <task>\` (e.g. \`!remind in 15m to take a break\`).`);
         }
@@ -2225,13 +2243,18 @@ class CommandHandler {
             isDM,
             task: parsed.task,
             dueAt: parsed.timestamp,
-            dueTimeStr: parsed.dueStr
-        });
+            dueTimeStr: parsed.dueStr,
+            repeat: parsed.repeat || null
+        }, nowMs);
+        const repeatLine = reminder.repeat
+            ? `• **Repeats:** ${this.reminderService.describeRepeat(reminder.repeat)}\n`
+            : '';
 
         return await message.reply(
             `⏰ **Reminder Scheduled!**\n` +
             `• **Task:** ${reminder.task}\n` +
             `• **Due:** ${reminder.dueTimeStr}\n` +
+            repeatLine +
             `• **ID:** \`${reminder.id}\`\n\n` +
             `*(I will notify you via ${isDM ? 'DM' : 'this channel'} when time is up.)*`
         );
@@ -2243,7 +2266,7 @@ class CommandHandler {
             return { content: '⏰ You have no active upcoming reminders. Set one with `!remind <time> to <task>`.', embeds: [], components: [] };
         }
 
-        const desc = list.map((r, i) => `**${i + 1}.** [${r.dueTimeStr}] ${r.task} \`[${r.id}]\``).join('\n');
+        const desc = list.map((r, i) => `**${i + 1}.**${r.repeat ? ' 🔁' : ''} [${r.dueTimeStr}] ${r.task} \`[${r.id}]\``).join('\n');
         const embed = new EmbedBuilder()
             .setTitle(`⏰ Active Reminders (${list.length})`)
             .setDescription(desc)
@@ -2278,6 +2301,82 @@ class CommandHandler {
         if (!this.reminderService) return await message.reply('ReminderService is not initialized.');
         const payload = this._buildReminderListPayload(message.author.id);
         return await message.reply(payload);
+    }
+
+    async cmdCommitments(message, nowMs = Date.now()) {
+        if (!this.dailyStore) {
+            return await message.reply('DailyStore is not initialized.');
+        }
+        const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+        let rows = [];
+        try {
+            rows = this.dailyStore.listOpenCommitments() || [];
+        } catch (err) {
+            return await message.reply(`❌ Failed to load commitments: ${err.message}`);
+        }
+        if (rows.length === 0) {
+            return await message.reply('✅ No open commitments right now.');
+        }
+
+        const dueOf = (row) => {
+            if (row?.due_at === null || row?.due_at === undefined || row?.due_at === '') return null;
+            const due = Number(row.due_at);
+            return Number.isFinite(due) ? due : null;
+        };
+        const ordered = [...rows].sort((a, b) => {
+            const aDue = dueOf(a);
+            const bDue = dueOf(b);
+            const aBucket = aDue === null ? 2 : (aDue <= now ? 0 : 1);
+            const bBucket = bDue === null ? 2 : (bDue <= now ? 0 : 1);
+            if (aBucket !== bBucket) return aBucket - bBucket;
+            if (aDue !== null && bDue !== null && aDue !== bDue) return aDue - bDue;
+            const aCreated = Number(a.created_at) || 0;
+            const bCreated = Number(b.created_at) || 0;
+            if (aCreated !== bCreated) return aCreated - bCreated;
+            return String(a.id || '').localeCompare(String(b.id || ''));
+        });
+
+        const lines = ordered.map((row, index) => {
+            const what = String(row.what || '').replace(/\s+/g, ' ').trim() || '(untitled commitment)';
+            const due = dueOf(row);
+            let dueText = 'no due date';
+            if (due !== null) {
+                const overdue = due <= now;
+                dueText = `due <t:${Math.floor(due / 1000)}:f> (${this._formatOwnerDateTime(due)})${overdue ? ' ⚠️ overdue' : ''}`;
+            }
+            return `**${index + 1}.** ${what} — ${dueText}`;
+        });
+        const hasOverdue = ordered.some(row => {
+            const due = dueOf(row);
+            return due !== null && due <= now;
+        });
+        const embed = new EmbedBuilder()
+            .setTitle(`📌 Open Commitments (${ordered.length})`)
+            .setColor(hasOverdue ? 0xf59e0b : 0x3b82f6)
+            .setDescription(lines.join('\n').slice(0, 4000))
+            .setFooter({ text: `${ordered.length} open • Overdue first • Times in owner timezone` })
+            .setTimestamp(now);
+
+        const components = [];
+        for (const row of ordered.slice(0, 5)) {
+            if (!row?.id) continue;
+            const labelName = String(row.what || 'commitment').replace(/\s+/g, ' ').trim();
+            components.push(new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`zen_commit_done:${row.id}`)
+                    .setLabel(`Done: ${labelName}`.slice(0, 80))
+                    .setStyle(ButtonStyle.Success),
+                new ButtonBuilder()
+                    .setCustomId(`zen_commit_snooze:${row.id}:60`)
+                    .setLabel('Snooze 1h')
+                    .setStyle(ButtonStyle.Secondary)
+            ));
+        }
+
+        return await message.reply({
+            embeds: [embed],
+            components
+        });
     }
 
     async cmdDeleteReminder(message, argText) {
@@ -3497,7 +3596,7 @@ class CommandHandler {
     // INTERACTIVE BUTTON & MODAL HANDLERS
     // ==========================================
 
-    async handleButtonInteraction(interaction) {
+    async handleButtonInteraction(interaction, nowMs = Date.now()) {
         if (!this.isOwner(interaction)) {
             return await interaction.reply({
                 content: 'Only Lance (bot owner) can use ZenBot interactive controls.',
@@ -3618,27 +3717,101 @@ class CommandHandler {
                 }
             }
 
-            if (action === 'zen_rem_snooze' || action === 'zen_rem_done') {
+            if (action === 'zen_rem_snooze' || action === 'zen_rem_done' || action === 'zen_rem_stop') {
                 if (!this.reminderService) {
                     return await interaction.reply({ content: 'ReminderService is not initialized.', flags: MessageFlags.Ephemeral });
                 }
                 const remId = parts[1];
                 if (action === 'zen_rem_snooze') {
                     const mins = parseInt(parts[2] || '15', 10) || 15;
-                    const res = this.reminderService.snoozeReminder(remId, mins, interaction.user.id);
+                    const res = this.reminderService.snoozeReminder(remId, mins, interaction.user.id, nowMs);
                     if (!res.success) return await interaction.reply({ content: `⚠️ ${res.message}`, flags: MessageFlags.Ephemeral });
                     return await interaction.reply({
                         content: `⏰ Snoozed **"${res.reminder.task}"** for **${mins}m** (next alert: **${res.reminder.dueTimeStr}**).`,
                         flags: MessageFlags.Ephemeral
                     });
-                } else {
-                    const res = this.reminderService.completeReminder(remId, interaction.user.id);
+                } else if (action === 'zen_rem_stop') {
+                    const res = this.reminderService.deleteReminder(remId, interaction.user.id);
+                    if (!res.success) {
+                        return await interaction.reply({ content: `⚠️ ${res.message}`, flags: MessageFlags.Ephemeral });
+                    }
                     try { await interaction.message.edit({ components: [] }); } catch (e) {}
                     return await interaction.reply({
-                        content: res.success ? `✅ Marked reminder **"${res.reminder.task}"** complete.` : `✅ Reminder marked complete.`,
+                        content: `🛑 Stopped repeating reminder **"${res.removed.task}"**.`,
+                        flags: MessageFlags.Ephemeral
+                    });
+                } else {
+                    const res = this.reminderService.completeReminder(remId, interaction.user.id, nowMs);
+                    if (!res.success) {
+                        return await interaction.reply({ content: `⚠️ ${res.message}`, flags: MessageFlags.Ephemeral });
+                    }
+                    try { await interaction.message.edit({ components: [] }); } catch (e) {}
+                    if (res.repeating) {
+                        const nextDue = Number(res.reminder.dueAt);
+                        const nextText = Number.isFinite(nextDue)
+                            ? `${this._formatOwnerDateTime(nextDue)} (<t:${Math.floor(nextDue / 1000)}:f>)`
+                            : 'the next scheduled time';
+                        return await interaction.reply({
+                            content: `✅ Done — this reminder repeats. Next: **${nextText}**. To stop it, use \`!delremind ${res.reminder.id}\` or tap **Stop repeating** on the next alert.`,
+                            flags: MessageFlags.Ephemeral
+                        });
+                    }
+                    return await interaction.reply({
+                        content: `✅ Marked reminder **"${res.reminder.task}"** complete.`,
                         flags: MessageFlags.Ephemeral
                     });
                 }
+            }
+
+            if (action === 'zen_commit_done' || action === 'zen_commit_snooze' || action === 'zen_commit_drop') {
+                if (!this.dailyStore) {
+                    return await interaction.reply({ content: 'DailyStore is not initialized.', flags: MessageFlags.Ephemeral });
+                }
+                const commitId = parts[1];
+                if (!commitId) {
+                    return await interaction.reply({ content: '⚠️ Commitment not found or already closed.', flags: MessageFlags.Ephemeral });
+                }
+                if (action === 'zen_commit_done') {
+                    const isOpen = (this.dailyStore.listOpenCommitments() || []).some(row => row.id === commitId);
+                    const commitment = isOpen ? this.dailyStore.completeCommitment(commitId, nowMs) : null;
+                    if (!commitment) {
+                        return await interaction.reply({ content: `⚠️ Commitment \`${commitId}\` not found or already closed.`, flags: MessageFlags.Ephemeral });
+                    }
+                    try {
+                        this.notifyService?.recordFeedback?.(interaction.message?.id || commitId, 'done');
+                    } catch (e) {}
+                    try { await interaction.message.edit({ components: [] }); } catch (e) {}
+                    return await interaction.reply({
+                        content: `✅ Completed commitment **${commitment.what}**.`,
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
+                if (action === 'zen_commit_snooze') {
+                    const mins = Math.max(1, parseInt(parts[2] || '60', 10) || 60);
+                    const commitment = this.dailyStore.snoozeCommitment(commitId, mins * 60 * 1000, nowMs);
+                    if (!commitment) {
+                        return await interaction.reply({ content: `⚠️ Commitment \`${commitId}\` not found or already closed.`, flags: MessageFlags.Ephemeral });
+                    }
+                    try {
+                        this.notifyService?.recordFeedback?.(interaction.message?.id || commitId, 'snoozed');
+                    } catch (e) {}
+                    return await interaction.reply({
+                        content: `⏰ Snoozed commitment **${commitment.what}** for **${mins}m**.`,
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
+                const commitment = this.dailyStore.cancelCommitment(commitId, nowMs);
+                if (!commitment) {
+                    return await interaction.reply({ content: `⚠️ Commitment \`${commitId}\` not found or already closed.`, flags: MessageFlags.Ephemeral });
+                }
+                try {
+                    this.notifyService?.recordFeedback?.(interaction.message?.id || commitId, 'dropped');
+                } catch (e) {}
+                try { await interaction.message.edit({ components: [] }); } catch (e) {}
+                return await interaction.reply({
+                    content: `🗑️ Dropped commitment **${commitment.what}**.`,
+                    flags: MessageFlags.Ephemeral
+                });
             }
 
             if (action === 'zen_avail_set') {
