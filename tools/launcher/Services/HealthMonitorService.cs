@@ -409,18 +409,28 @@ namespace ZenLauncher.Services
             var botDetail = snap.State switch
             {
                 BotLifecycleState.Maintenance => string.IsNullOrWhiteSpace(snap.MaintenanceReason)
-                    ? $"PID {snap.ActivePid} · DND responder"
+                    ? "DND responder"
                     : snap.MaintenanceReason!,
                 BotLifecycleState.Online when snap.ActivePid.HasValue =>
-                    $"PID {snap.ActivePid} · {FormatUptime(snap.UptimeSec)} · {snap.MemoryMb:0.#} MB",
+                    $"Online · up {FormatUptime(snap.UptimeSec)}",
                 BotLifecycleState.Standby when snap.ActivePid.HasValue =>
-                    $"PID {snap.ActivePid} · Standby · {snap.MemoryMb:0.#} MB",
+                    "Standby",
                 BotLifecycleState.Degraded when snap.ActivePid.HasValue =>
-                    $"PID {snap.ActivePid} · restart to enable pipe",
+                    "Restart to enable pipe",
                 BotLifecycleState.Starting when snap.ActivePid.HasValue =>
-                    $"PID {snap.ActivePid} · connecting gateway…",
+                    "Connecting gateway…",
                 _ => "Stopped intentionally"
             };
+            var botTechnicalDetail = snap.ActivePid.HasValue
+                ? snap.State switch
+                {
+                    BotLifecycleState.Online or BotLifecycleState.Standby =>
+                        $"PID {snap.ActivePid} · {snap.MemoryMb:0.#} MB",
+                    BotLifecycleState.Maintenance or BotLifecycleState.Degraded or BotLifecycleState.Starting =>
+                        $"PID {snap.ActivePid}",
+                    _ => string.Empty
+                }
+                : string.Empty;
 
             var apiState = snap.HealthPort <= 0
                 ? "OFF (OPTIONAL)"
@@ -431,7 +441,13 @@ namespace ZenLauncher.Services
                 : (snap.HealthPort <= 0 ? "Set HEALTH_PORT=3000 to enable" : "Ready for /api/capture");
 
             var sqliteMb = snap.SqliteTotalBytes / (1024.0 * 1024.0);
-            var memDetail = $"{sqliteMb:0.0} MB DB+WAL · {snap.ActiveAutomationsCount} active auto(s)";
+            var memDetail = snap.ActiveAutomationsCount switch
+            {
+                0 => "No active automations",
+                1 => "1 active automation",
+                _ => $"{snap.ActiveAutomationsCount} active automations"
+            };
+            var memTechnicalDetail = $"{sqliteMb:0.0} MB DB+WAL";
 
             var aiState = hasProviderKey ? snap.ActiveProvider.ToUpperInvariant() : "KEY MISSING";
             var aiColor = hasProviderKey ? "#818CF8" : "#F87171";
@@ -447,6 +463,7 @@ namespace ZenLauncher.Services
                     Title = "DISCORD BOT",
                     StateText = botStateText,
                     Detail = botDetail,
+                    TechnicalDetail = botTechnicalDetail,
                     ToolTipText = snap.DiscordTag != null ? $"Logged in as {snap.DiscordTag}" : "Double-click to filter bot logs; right-click for actions.",
                     StateColorHex = botColor,
                     BorderAccentHex = snap.State == BotLifecycleState.Online ? "#1E3A3A" : "#334155",
@@ -469,6 +486,7 @@ namespace ZenLauncher.Services
                     Title = "MEMORY & AUTOMATIONS",
                     StateText = $"{snap.ActiveAutomationsCount} ACTIVE",
                     Detail = memDetail,
+                    TechnicalDetail = memTechnicalDetail,
                     ToolTipText = "SQLite FTS5 + Daily JARVIS database and automations. Double-click to open data folder.",
                     StateColorHex = "#38BDF8",
                     BorderAccentHex = "#334155",
@@ -565,7 +583,10 @@ namespace ZenLauncher.Services
                 IsOk = nodeCode == 0,
                 StatusText = nodeCode == 0 ? nodeOut.Trim() : "Missing",
                 Detail = nodeCode == 0 ? "Detected on PATH." : "Node.js 20+ (24 recommended) not found.",
-                Guidance = "Install Node.js LTS from https://nodejs.org/ and restart the launcher."
+                Guidance = "Install Node.js LTS from https://nodejs.org/ and restart the launcher.",
+                FixLabel = "Download Node.js",
+                FixAction = "OpenUrl",
+                FixTarget = "https://nodejs.org/"
             });
 
             // 2. node:sqlite
@@ -578,7 +599,10 @@ namespace ZenLauncher.Services
                 IsWarning = sqliteCode != 0,
                 StatusText = sqliteCode == 0 ? "Supported" : "Unavailable",
                 Detail = sqliteCode == 0 ? "Built-in SQLite FTS5 engine available." : "Upgrade to Node 22.5+/24 for built-in node:sqlite.",
-                Guidance = "Daily JARVIS memory requires Node.js with built-in node:sqlite."
+                Guidance = "Daily JARVIS memory requires Node.js with built-in node:sqlite.",
+                FixLabel = "Download Node.js",
+                FixAction = "OpenUrl",
+                FixTarget = "https://nodejs.org/en/download"
             });
 
             // 3. node_modules
@@ -590,7 +614,10 @@ namespace ZenLauncher.Services
                 IsOk = nmExists,
                 StatusText = nmExists ? "Installed" : "Missing",
                 Detail = nmExists ? "node_modules folder found." : "Run npm install in repository root.",
-                Guidance = "Open a terminal in the repo root and run npm install."
+                Guidance = "Open a terminal in the repo root and run npm install.",
+                FixLabel = "Open npm install docs",
+                FixAction = "OpenUrl",
+                FixTarget = "https://docs.npmjs.com/cli/v10/commands/npm-install"
             });
 
             // 4. zen.env & security.env
@@ -603,7 +630,10 @@ namespace ZenLauncher.Services
                 IsOk = zenEnvExists,
                 StatusText = zenEnvExists ? "Present" : "Missing",
                 Detail = zenEnvExists ? "Runtime configuration found." : "Copy .env.example to zen.env.",
-                Guidance = "Use Config & Keys to create/configure zen.env."
+                Guidance = "Use Config & Keys to create/configure zen.env.",
+                FixLabel = "Create zen.env from template",
+                FixAction = "CreateFromTemplate",
+                FixTarget = "zen.env"
             });
             items.Add(new PrerequisiteItem
             {
@@ -613,7 +643,10 @@ namespace ZenLauncher.Services
                 IsWarning = !secEnvExists,
                 StatusText = secEnvExists ? "Present" : "Missing",
                 Detail = secEnvExists ? "Owner/Vault security lock found." : "Copy security.env.example to security.env.",
-                Guidance = "Recommended for fail-closed owner & vault protection."
+                Guidance = "Recommended for fail-closed owner & vault protection.",
+                FixLabel = "Create security.env from template",
+                FixAction = "CreateFromTemplate",
+                FixTarget = "security.env"
             });
 
             // 5. Token & primary LLM key presence (boolean only — NEVER reveal values)
@@ -625,7 +658,10 @@ namespace ZenLauncher.Services
                 IsOk = hasDiscordToken,
                 StatusText = hasDiscordToken ? "Set" : "Missing",
                 Detail = hasDiscordToken ? "Bot token configured (masked)." : "Required to log into Discord.",
-                Guidance = "Set DISCORD_TOKEN in Config & Keys -> General (zen.env)."
+                Guidance = "Set DISCORD_TOKEN in Config & Keys -> General (zen.env).",
+                FixLabel = "Set token in Config & Keys",
+                FixAction = "OpenConfig",
+                FixTarget = "zen.env"
             });
 
             var provider = (_envService.GetEffectiveValue(repoRoot, "DEFAULT_PROVIDER") ?? "groq").Trim().ToLowerInvariant();
@@ -638,7 +674,10 @@ namespace ZenLauncher.Services
                 IsWarning = !hasLlmKey,
                 StatusText = hasLlmKey ? "Set" : "Missing",
                 Detail = hasLlmKey ? $"Credentials detected for {provider} (masked)." : $"Missing API key/config for {provider}.",
-                Guidance = "Configure the API key for your active provider in Config & Keys."
+                Guidance = "Configure the API key for your active provider in Config & Keys.",
+                FixLabel = "Set API key in Config & Keys",
+                FixAction = "OpenConfig",
+                FixTarget = "zen.env"
             });
 
             return new SetupSummary

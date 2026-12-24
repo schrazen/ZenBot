@@ -1,99 +1,173 @@
 <Window x:Class="ZenLauncher.Dialogs.SetupCheckDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Environment &amp; Setup Check"
+        Title="Setup"
         Icon="pack://application:,,,/Assets/app.ico"
-        Width="680"
-        Height="520"
-        MinWidth="600"
-        MinHeight="440"
+        Width="560"
+        Height="480"
+        MinWidth="480"
+        MinHeight="360"
         WindowStartupLocation="CenterOwner"
         Background="{StaticResource BgPrimary}"
-        Foreground="{StaticResource TextPrimary}">
-    <Grid Margin="18">
+        Foreground="{StaticResource TextPrimary}"
+        FontFamily="{StaticResource AppFontFamily}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+    <Window.Resources>
+        <Style x:Key="SetupSectionHeaderStyle" TargetType="{x:Type TextBlock}">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="{StaticResource TextMuted}"/>
+            <Setter Property="Margin" Value="2,0,0,6"/>
+        </Style>
+
+        <DataTemplate x:Key="SetupCheckRowTemplate">
+            <Border Background="Transparent"
+                    BorderBrush="{StaticResource BorderSubtle}"
+                    BorderThickness="0,1,0,0"
+                    Padding="12,10">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Ellipse Grid.Column="0"
+                             Width="8"
+                             Height="8"
+                             Fill="{Binding DotBrush}"
+                             VerticalAlignment="Top"
+                             Margin="0,5,11,0"/>
+
+                    <StackPanel Grid.Column="1">
+                        <TextBlock Text="{Binding Name}"
+                                   FontSize="12.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource TextPrimary}"/>
+                        <TextBlock Text="{Binding Detail}"
+                                   FontSize="11.5"
+                                   Foreground="{StaticResource TextSecondary}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,2,0,0"/>
+                        <TextBlock Text="{Binding Guidance}"
+                                   FontSize="11"
+                                   Foreground="{StaticResource TextMuted}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,3,0,0"
+                                   Visibility="{Binding GuidanceVisibility}"/>
+                    </StackPanel>
+
+                    <Button Grid.Column="2"
+                            Content="{Binding FixLabel}"
+                            Style="{Binding FixButtonStyle}"
+                            Visibility="{Binding FixVisibility}"
+                            Tag="{Binding}"
+                            VerticalAlignment="Center"
+                            Margin="12,0,0,0"
+                            Click="FixButton_Click"/>
+                </Grid>
+            </Border>
+        </DataTemplate>
+    </Window.Resources>
+
+    <Grid Margin="20,18,20,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <DockPanel Grid.Row="0" Margin="0,0,0,14">
-            <StackPanel>
-                <TextBlock Text="Environment &amp; Setup Check" FontSize="18" FontWeight="SemiBold"/>
-                <TextBlock x:Name="SummaryText" Text="Inspecting runtime prerequisites (secret values are never shown)."
-                           FontSize="12" Foreground="{StaticResource TextMuted}" Margin="0,3,0,0"/>
-            </StackPanel>
+        <!-- Check again is declared before the hero text so DockPanel LastChildFill does not stretch the button. -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,14" LastChildFill="True">
             <Button x:Name="RefreshButton"
                     DockPanel.Dock="Right"
-                    Content="Refresh"
-                    Style="{StaticResource CompactButtonStyle}"
-                    VerticalAlignment="Center"
-                    Padding="14,6"
+                    Content="Check again"
+                    Style="{StaticResource QuietButtonStyle}"
+                    VerticalAlignment="Top"
+                    Padding="10,5"
                     Click="RefreshButton_Click"/>
+            <StackPanel>
+                <StackPanel Orientation="Horizontal">
+                    <Ellipse x:Name="HeroDot"
+                             Width="10"
+                             Height="10"
+                             Fill="{StaticResource StateOffline}"
+                             VerticalAlignment="Center"
+                             Margin="0,0,9,0"/>
+                    <TextBlock x:Name="HeroTitleText"
+                               Text="Checking…"
+                               FontSize="20"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimary}"/>
+                </StackPanel>
+                <TextBlock x:Name="HeroSubtitleText"
+                           Text="Inspecting runtime prerequisites. Secret values are never shown."
+                           FontSize="11.5"
+                           Foreground="{StaticResource TextMuted}"
+                           TextWrapping="Wrap"
+                           Margin="19,3,0,0"/>
+            </StackPanel>
         </DockPanel>
 
-        <Border Grid.Row="1"
-                Background="{StaticResource BgHeader}"
-                BorderBrush="{StaticResource BorderSubtle}"
-                BorderThickness="1"
-                CornerRadius="8"
-                Padding="10">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <ItemsControl x:Name="ChecksItemsControl">
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Border Background="{StaticResource BgCard}"
-                                    BorderBrush="{StaticResource BorderSubtle}"
-                                    BorderThickness="1"
-                                    CornerRadius="6"
-                                    Padding="12,9"
-                                    Margin="0,0,0,8">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Ellipse Grid.Column="0"
-                                             Width="10" Height="10"
-                                             Fill="{Binding DotBrush}"
-                                             VerticalAlignment="Center"
-                                             Margin="0,0,12,0"/>
-                                    <StackPanel Grid.Column="1">
-                                        <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold"/>
-                                        <TextBlock Text="{Binding Detail}" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,2,0,0"/>
-                                        <TextBlock Text="{Binding Guidance}" FontSize="11" Foreground="{StaticResource StateMaintenance}" TextWrapping="Wrap" Margin="0,2,0,0" Visibility="{Binding GuidanceVisibility}"/>
-                                    </StackPanel>
-                                    <Border Grid.Column="2"
-                                            Background="{StaticResource BgPrimary}"
-                                            BorderBrush="{StaticResource BorderSubtle}"
-                                            BorderThickness="1"
-                                            CornerRadius="5"
-                                            Padding="8,3"
-                                            VerticalAlignment="Center"
-                                            Margin="10,0,0,0">
-                                        <TextBlock Text="{Binding StatusText}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding DotBrush}"/>
-                                    </Border>
-                                </Grid>
-                            </Border>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-            </ScrollViewer>
-        </Border>
+        <ScrollViewer Grid.Row="1"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="0,0,4,0">
+                <StackPanel x:Name="NeedsFixingGroup" Margin="0,0,0,14" Visibility="Collapsed">
+                    <TextBlock Text="NEEDS FIXING" Style="{StaticResource SetupSectionHeaderStyle}"/>
+                    <Border Background="{StaticResource BgElevated}"
+                            BorderBrush="{StaticResource BorderSubtle}"
+                            BorderThickness="1"
+                            CornerRadius="8">
+                        <ItemsControl x:Name="NeedsFixingItemsControl"
+                                      ItemTemplate="{StaticResource SetupCheckRowTemplate}"/>
+                    </Border>
+                </StackPanel>
 
-        <DockPanel Grid.Row="2" Margin="0,14,0,0">
-            <Button Content="Open Config &amp; Keys"
-                    Style="{StaticResource SolidIndigoButtonStyle}"
-                    Padding="14,7"
-                    Click="OpenConfigButton_Click"/>
+                <StackPanel x:Name="SuggestionsGroup" Margin="0,0,0,14" Visibility="Collapsed">
+                    <TextBlock Text="SUGGESTIONS" Style="{StaticResource SetupSectionHeaderStyle}"/>
+                    <Border Background="{StaticResource BgElevated}"
+                            BorderBrush="{StaticResource BorderSubtle}"
+                            BorderThickness="1"
+                            CornerRadius="8">
+                        <ItemsControl x:Name="SuggestionsItemsControl"
+                                      ItemTemplate="{StaticResource SetupCheckRowTemplate}"/>
+                    </Border>
+                </StackPanel>
+
+                <StackPanel x:Name="PassedGroup" Margin="0,0,0,8" Visibility="Collapsed">
+                    <Button x:Name="PassedToggleButton"
+                            Style="{StaticResource QuietButtonStyle}"
+                            HorizontalAlignment="Left"
+                            Padding="4,4"
+                            Margin="0,0,0,6"
+                            Click="PassedToggleButton_Click"/>
+                    <Border x:Name="PassedPanel"
+                            Visibility="Collapsed"
+                            Background="{StaticResource BgElevated}"
+                            BorderBrush="{StaticResource BorderSubtle}"
+                            BorderThickness="1"
+                            CornerRadius="8">
+                        <ItemsControl x:Name="PassedItemsControl"
+                                      ItemTemplate="{StaticResource SetupCheckRowTemplate}"/>
+                    </Border>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+
+        <DockPanel Grid.Row="2" Margin="0,14,0,0" LastChildFill="True">
             <Button DockPanel.Dock="Right"
                     Content="Close"
-                    Style="{StaticResource SolidDarkSlateButtonStyle}"
-                    MinWidth="90"
-                    Padding="14,7"
-                    HorizontalAlignment="Right"
+                    Style="{StaticResource QuietButtonStyle}"
+                    MinWidth="80"
+                    Padding="14,6"
                     Click="CloseButton_Click"/>
+            <Button Content="Open Config &amp; Keys"
+                    Style="{StaticResource QuietButtonStyle}"
+                    Padding="10,6"
+                    HorizontalAlignment="Left"
+                    Click="OpenConfigButton_Click"/>
         </DockPanel>
     </Grid>
 </Window>

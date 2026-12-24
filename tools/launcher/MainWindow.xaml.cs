@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -23,11 +24,10 @@ using ZenLauncher.Services;
 
 namespace ZenLauncher
 {
-    public partial class MainWindow : Window
+    public partial class MainWindow : Window, INotifyPropertyChanged
     {
-        private const double CollapsedHeight = 400;
-        private const double CollapsedMinHeight = 380;
-        private const double ExpandedMinHeight = 600;
+        private const double CompactWidth = 400;
+        private const double ExpandedMinHeight = 520;
 
         private LauncherConfig _config;
         private readonly string _repoRoot;
@@ -45,8 +45,16 @@ namespace ZenLauncher
         private readonly ConcurrentQueue<(LogLineEntry? Entry, bool IsUpdate)> _pending =
             new ConcurrentQueue<(LogLineEntry?, bool)>();
         private readonly DispatcherTimer _flushTimer;
+        private readonly DispatcherTimer _statusTimer;
+        private string? _status;
+        private string _detail = string.Empty;
+        private bool _isConsoleWide;
+        private bool _appliedCloudMode;
+        private bool _appliedExpanded;
+        private long _operationStartedAt;
 
         private HealthSnapshotModel _snapshot = new HealthSnapshotModel();
+        private ICollectionView? _cardsView;
         private ScrollViewer? _logScroll;
         private CancellationTokenSource? _operationCts;
         private bool _busy;
@@ -55,14 +63,31 @@ namespace ZenLauncher
         private bool _crashed;
         private bool _autoScroll = true;
         private int _newLines;
-        private bool _expanded = true;
+        private bool _expanded;
+        private double _expandedWidth;
         private double _expandedHeight;
         private bool _exitingLauncher;
         private bool _closed;
 
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public bool ShowTechnicalDetails => _config.Display.ShowTechnicalDetails;
+
+        public bool IsConsoleWide
+        {
+            get => _isConsoleWide;
+            private set
+            {
+                if (_isConsoleWide == value) return;
+                _isConsoleWide = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsConsoleWide)));
+            }
+        }
+
         public MainWindow()
         {
             _config = LoadConfig();
+            _appliedCloudMode = _config.IsCloudMode;
             _repoRoot = _config.ResolvedWorkspaceRoot ?? Environment.CurrentDirectory;
 
             var pipes = new PipeControlClient();
@@ -72,15 +97,13 @@ namespace ZenLauncher
 
             InitializeComponent();
 
-            CardsControl.ItemsSource = _cards;
+            _cardsView = CollectionViewSource.GetDefaultView(_cards);
+            _cardsView.Filter = FilterCard;
+            CardsControl.ItemsSource = _cardsView;
             LogList.ItemsSource = _visible;
-            TrayCheck.IsChecked = _config.MinimizeToTray;
+            _expanded = _config.ConsoleExpanded;
+            _expandedWidth = Math.Max(CompactWidth, _config.ExpandedWindowWidth);
             _expandedHeight = Math.Max(ExpandedMinHeight, _config.ExpandedWindowHeight);
-            Height = _expandedHeight;
-            if (!_config.ConsoleExpanded)
-            {
-                SetConsoleExpanded(false, persist: false);
-            }
 
             _tray = new TrayIconService();
             _tray.OpenRequested += RestoreFromTray;
@@ -93,6 +116,14 @@ namespace ZenLauncher
             _flushTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
             _flushTimer.Tick += (_, _) => FlushLog();
 
+            _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+            _statusTimer.Tick += (_, _) =>
+            {
+                _statusTimer.Stop();
+                _status = null;
+                HeroDetailText.Text = _status ?? _detail;
+            };
+
             _log.EntryReceived += OnLogEntry;
             _log.LogReset += () => _pending.Enqueue((null, false));
             _lifecycle.LifecycleLogEmitted += OnLifecycleMessage;
@@ -102,12 +133,14 @@ namespace ZenLauncher
             Loaded += OnLoaded;
             Closing += OnClosing;
             PreviewKeyDown += OnPreviewKeyDown;
+            SizeChanged += OnWindowSizeChanged;
             if (Application.Current != null)
             {
                 Application.Current.SessionEnding += (_, _) => _exitingLauncher = true;
             }
 
             ApplyModeSwitch();
+            ApplyDisplay();
             UpdateUi();
         }
 
@@ -151,14 +184,10 @@ namespace ZenLauncher
                 _log.Start();
                 _flushTimer.Start();
                 _health.Start(_repoRoot, _config);
-                AutostartCheck.IsEnabled = false;
-                AutostartCheck.IsChecked = await _autostart.IsEnabledAsync();
-                AutostartCheck.IsEnabled = true;
                 await RefreshSetupDotAsync();
             }
             catch (Exception ex)
             {
-                AutostartCheck.IsEnabled = true;
                 LogLauncher(LogLevel.Error, $"Startup check failed: {ex.Message}");
             }
         }
@@ -174,10 +203,12 @@ namespace ZenLauncher
 
             // Exit the launcher only: ZenBot and the bridge keep running.
             _closed = true;
-            var height = _expanded && WindowState == WindowState.Normal ? ActualHeight : _expandedHeight;
-            _config.ExpandedWindowHeight = Math.Max(ExpandedMinHeight, height);
+            CaptureExpandedSize();
+            _config.ExpandedWindowWidth = Math.Max(CompactWidth, _expandedWidth);
+            _config.ExpandedWindowHeight = Math.Max(ExpandedMinHeight, _expandedHeight);
             SaveConfig();
             _flushTimer.Stop();
+            _statusTimer.Stop();
             _log.Dispose();
             _health.Dispose();
             _tray.Dispose();
@@ -210,6 +241,7 @@ namespace ZenLauncher
             {
                 _cards.Clear();
                 foreach (var card in next) _cards.Add(card);
+                _cardsView?.Refresh();
                 return;
             }
 
@@ -218,11 +250,21 @@ namespace ZenLauncher
                 _cards[i].Title = next[i].Title;
                 _cards[i].StateText = next[i].StateText;
                 _cards[i].Detail = next[i].Detail;
+                _cards[i].TechnicalDetail = next[i].TechnicalDetail;
                 _cards[i].ToolTipText = next[i].ToolTipText;
                 _cards[i].StateColorHex = next[i].StateColorHex;
                 _cards[i].BorderAccentHex = next[i].BorderAccentHex;
                 _cards[i].IsOptionalOff = next[i].IsOptionalOff;
+                _cards[i].ActionTag = next[i].ActionTag;
             }
+
+            _cardsView?.Refresh();
+        }
+
+        private bool FilterCard(object item)
+        {
+            if (item is not StatusCardModel card) return false;
+            return _config.Display.ShowUnusedFeatures || !card.IsOptionalOff;
         }
 
         private BotLifecycleState EffectiveState =>
@@ -236,9 +278,8 @@ namespace ZenLauncher
             var state = EffectiveState;
             var color = BrushFrom(HealthMonitorService.GetStateColor(state));
 
-            PillDot.Fill = color;
-            LogoDot.Fill = color;
-            PillText.Text = state.ToString().ToUpperInvariant();
+            HeroDot.Fill = color;
+            HeroStateText.Text = StateDisplayName(state);
 
             var bot = _cards.FirstOrDefault(c => c.Id == "bot");
             if (bot != null && state == BotLifecycleState.Crashed)
@@ -259,10 +300,12 @@ namespace ZenLauncher
             }
             else
             {
-                live = state.ToString().ToLowerInvariant();
+                live = StateDisplayName(state).TrimEnd('…').ToLowerInvariant();
             }
 
-            SubtitleText.Text = $"{(cloud ? "Cloud Companion" : "Local PC")} · {live}";
+            var detail = $"{(cloud ? "Cloud Companion" : "Local PC")} · {live}";
+            _detail = detail;
+            HeroDetailText.Text = _status ?? detail;
             AttachmentText.Text = _snapshot.AttachmentLabel;
 
             var offline = state is BotLifecycleState.Offline or BotLifecycleState.Crashed;
@@ -272,23 +315,46 @@ namespace ZenLauncher
 
             StartLabel.Text = cloud ? "Start Bridge" : standby ? "Wake Bot" : maintenance ? "Resume Bot" : "Start Bot";
             StopLabel.Text = starting ? "Cancel Start" : cloud ? "Stop Bridge" : maintenance ? "Go Offline" : "Stop";
+            if (_busy && _cancelStartRequested) StopLabel.Text = "Cancelling…";
             RestartLabel.Text = cloud ? "Restart Bridge" : "Restart";
-            MaintenanceLabel.Text = maintenance ? "Change Reason…" : "Maintenance…";
 
             StartButton.IsEnabled = !_busy && (offline || standby || maintenance);
             StopButton.IsEnabled = _busy ? _busyStarting && !_cancelStartRequested : !offline;
             RestartButton.IsEnabled = !_busy && !offline;
-            MaintenanceButton.IsEnabled = !_busy && !cloud
+            if (!_busy || _busyStarting)
+            {
+                StartButton.Visibility = !starting && (offline || standby || maintenance)
+                    ? Visibility.Visible : Visibility.Collapsed;
+                RestartButton.Visibility = !starting && !offline && !maintenance
+                    ? Visibility.Visible : Visibility.Collapsed;
+                StopButton.Visibility = starting || !offline
+                    ? Visibility.Visible : Visibility.Collapsed;
+            }
+            var canMaintenance = !_busy && !cloud
                 && state is not (BotLifecycleState.Starting or BotLifecycleState.Stopping);
-            MaintenanceButton.ToolTip = cloud ? "Manage from Discord" : null;
+            MaintenanceMenuItem.IsEnabled = canMaintenance;
+            MaintenanceMenuItem.Header = maintenance ? "Change Reason…" : "Maintenance…";
+            MaintenanceMenuItem.ToolTip = cloud ? "Manage from Discord" : null;
             ModeLocalButton.IsEnabled = !_busy;
             ModeCloudButton.IsEnabled = !_busy;
 
             OperationProgress.IsIndeterminate = _busy || state is BotLifecycleState.Starting or BotLifecycleState.Stopping;
             OperationProgress.Visibility = OperationProgress.IsIndeterminate ? Visibility.Visible : Visibility.Hidden;
 
-            _tray?.UpdateState(state, cloud, $"ZenBot · {SubtitleText.Text}");
+            _tray?.UpdateState(state, cloud, $"ZenBot · {detail}");
         }
+
+        private static string StateDisplayName(BotLifecycleState state) => state switch
+        {
+            BotLifecycleState.Online => "Online",
+            BotLifecycleState.Starting => "Starting…",
+            BotLifecycleState.Standby => "Standby",
+            BotLifecycleState.Maintenance => "Maintenance",
+            BotLifecycleState.Stopping => "Stopping…",
+            BotLifecycleState.Degraded => "Unverified",
+            BotLifecycleState.Crashed => "Crashed",
+            _ => "Offline"
+        };
 
         private void ApplyModeSwitch()
         {
@@ -299,9 +365,16 @@ namespace ZenLauncher
         private async Task RefreshSetupDotAsync()
         {
             var summary = await _health.RunSetupChecksAsync(_repoRoot);
-            var key = summary.AllOk ? "StateOnline"
-                : summary.Items.Any(i => !i.IsOk && !i.IsWarning) ? "StateCrashed" : "StateMaintenance";
-            SetupDot.Fill = (Brush)FindResource(key);
+            if (summary.AllOk)
+            {
+                SetupButton.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var hasErrors = summary.Items.Any(i => !i.IsOk && !i.IsWarning);
+            SetupIcon.Foreground = (Brush)FindResource(hasErrors ? "StateCrashed" : "StateMaintenance");
+            SetupButton.ToolTip = hasErrors ? "Setup needs attention" : "Setup has suggestions";
+            SetupButton.Visibility = Visibility.Visible;
         }
 
         // ───────────────────────── Lifecycle actions ─────────────────────────
@@ -314,17 +387,19 @@ namespace ZenLauncher
             _busy = true;
             _busyStarting = starting;
             _cancelStartRequested = false;
+            _operationStartedAt = Environment.TickCount64;
             _crashed = false;
             using var cts = new CancellationTokenSource();
             _operationCts = cts;
             var progress = new Progress<string>(message =>
             {
-                if (_busy) OperationStatusText.Text = message;
+                if (_busy) SetStatus(message);
             });
-            OperationStatusText.Text = label;
+            SetStatus(label);
             UpdateUi();
 
             var outcome = label;
+            var succeeded = false;
             try
             {
                 ProcessActionResult result;
@@ -335,7 +410,7 @@ namespace ZenLauncher
                 catch (OperationCanceledException) when (_cancelStartRequested)
                 {
                     // The child may already be spawned, so cancelling means stopping it.
-                    OperationStatusText.Text = "Cancelling start…";
+                    SetStatus("Cancelling start…");
                     _busyStarting = false;
                     UpdateUi();
                     result = _config.IsCloudMode
@@ -344,6 +419,7 @@ namespace ZenLauncher
                 }
 
                 outcome = result.Message;
+                succeeded = result.Succeeded;
                 ReportResult(result);
             }
             catch (Exception ex)
@@ -359,7 +435,7 @@ namespace ZenLauncher
             }
 
             if (_closed) return;
-            OperationStatusText.Text = outcome;
+            SetStatus(succeeded ? null : outcome);
             UpdateUi();
             try
             {
@@ -447,7 +523,8 @@ namespace ZenLauncher
         {
             if (_busy)
             {
-                if (_busyStarting && !_cancelStartRequested)
+                if (_busyStarting && !_cancelStartRequested
+                    && Environment.TickCount64 - _operationStartedAt >= 500)
                 {
                     _cancelStartRequested = true;
                     _operationCts?.Cancel();
@@ -518,6 +595,16 @@ namespace ZenLauncher
                 var running = await pipes.GetStatusAsync(pipeName) != null
                     || (_snapshot.ActivePid.HasValue && _snapshot.State != BotLifecycleState.Offline);
                 var what = toCloud ? "the local bot (or maintenance responder)" : "the PC bridge";
+                var autostartOn = false;
+                try
+                {
+                    autostartOn = await _autostart.IsEnabledAsync();
+                }
+                catch
+                {
+                    // A failed autostart probe must not block mode switching.
+                }
+
                 var preview =
                     $"Switch to {(toCloud ? "Cloud Companion" : "Local PC")}?\n\n" +
                     $"Stops: {(running ? what : "nothing")}\n" +
@@ -525,7 +612,7 @@ namespace ZenLauncher
                     (toCloud
                         ? "Only one bot may use the Discord token, so the local bot cannot stay up beside the cloud bot."
                         : "Starting a local bot is refused while the cloud bot is online, to avoid two bots on one token.") +
-                    (AutostartCheck.IsChecked == true ? "\n\nStart at login keeps its old mode until you toggle it off and on." : string.Empty);
+                    (autostartOn ? "\n\nStart at login keeps its old mode until you toggle it off and on." : string.Empty);
                 if (!Confirm(preview, "Switch mode")) return;
 
                 if (running)
@@ -545,7 +632,7 @@ namespace ZenLauncher
                 _config.Mode = toCloud ? "cloud" : "local";
                 SaveConfig();
                 await ApplyConfigAsync();
-                OperationStatusText.Text = $"Switched to {(toCloud ? "Cloud Companion" : "Local PC")}.";
+                SetStatus($"Switched to {(toCloud ? "Cloud Companion" : "Local PC")}.");
             }
             catch (Exception ex)
             {
@@ -553,44 +640,39 @@ namespace ZenLauncher
             }
         }
 
+        private void SyncExpandedFromConfig()
+        {
+            var want = _config.ConsoleExpanded;
+            if (want == _expanded) return;
+
+            CaptureExpandedSize();
+            if (!want && WindowState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+            }
+            _expanded = want;
+        }
+
+        private void CaptureExpandedSize()
+        {
+            if (!_expanded || !IsLoaded || WindowState != WindowState.Normal) return;
+            _expandedWidth = Math.Max(CompactWidth, ActualWidth);
+            _expandedHeight = Math.Max(ExpandedMinHeight, ActualHeight);
+        }
+
         private async Task ApplyConfigAsync()
         {
+            var modeChanged = _appliedCloudMode != _config.IsCloudMode;
             _health.UpdateConfig(_config);
             _crashed = false;
             _snapshot = new HealthSnapshotModel();
-            _cards.Clear();
-            TrayCheck.IsChecked = _config.MinimizeToTray;
+            if (modeChanged) _cards.Clear();
+            _appliedCloudMode = _config.IsCloudMode;
+            SyncExpandedFromConfig();
             ApplyModeSwitch();
+            ApplyDisplay();
             UpdateUi();
             await _health.RefreshNowAsync();
-        }
-
-        private void TrayCheck_Click(object sender, RoutedEventArgs e)
-        {
-            _config.MinimizeToTray = TrayCheck.IsChecked == true;
-            SaveConfig();
-        }
-
-        private async void Autostart_Click(object sender, RoutedEventArgs e)
-        {
-            var enable = AutostartCheck.IsChecked == true;
-            AutostartCheck.IsEnabled = false;
-            try
-            {
-                var (success, message) = await _autostart.SetEnabledAsync(_repoRoot, enable, _config.IsCloudMode);
-                LogLauncher(success ? LogLevel.Success : LogLevel.Error, message);
-                OperationStatusText.Text = success ? message : "Could not change Start at login — see console.";
-                AutostartCheck.IsChecked = await _autostart.IsEnabledAsync();
-            }
-            catch (Exception ex)
-            {
-                AutostartCheck.IsChecked = !enable;
-                LogLauncher(LogLevel.Error, $"Start at login failed: {ex.Message}");
-            }
-            finally
-            {
-                AutostartCheck.IsEnabled = true;
-            }
         }
 
         private void SaveConfig()
@@ -612,6 +694,49 @@ namespace ZenLauncher
             RestoreFromTray();
             dialog.Owner = this;
             return dialog.ShowDialog() == true;
+        }
+
+        private void Settings_Click(object sender, RoutedEventArgs e)
+        {
+            _ = OpenLauncherSettingsAsync();
+        }
+
+        private async Task OpenLauncherSettingsAsync()
+        {
+            try
+            {
+                var dialog = new LauncherSettingsDialog(_repoRoot, _config, _autostart, SwitchModeAsync);
+                ShowOwned(dialog);
+
+                _health.UpdateConfig(_config);
+                SyncExpandedFromConfig();
+                ApplyModeSwitch();
+                ApplyDisplay();
+                UpdateUi();
+
+                if (dialog.EditConfigRequested)
+                {
+                    await OpenConfigKeysAsync(securityTab: false, launcherTab: true);
+                }
+                else
+                {
+                    await RefreshSetupDotAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                LogLauncher(LogLevel.Error, $"Launcher settings failed: {ex.Message}");
+            }
+        }
+
+        private void Overflow_Click(object sender, RoutedEventArgs e)
+        {
+            if (OverflowMenu == null) return;
+            OverflowMenu.PlacementTarget = OverflowButton;
+            OverflowMenu.Placement = PlacementMode.Custom;
+            OverflowMenu.CustomPopupPlacementCallback = (popupSize, targetSize, _) =>
+                new[] { new CustomPopupPlacement(new Point(targetSize.Width - popupSize.Width, targetSize.Height + 4), PopupPrimaryAxis.Horizontal) };
+            OverflowMenu.IsOpen = true;
         }
 
         private async void Setup_Click(object sender, RoutedEventArgs e)
@@ -666,17 +791,21 @@ namespace ZenLauncher
 
         private async void ConfigKeys_Click(object sender, RoutedEventArgs e) => await OpenConfigKeysAsync(securityTab: false);
 
-        private async Task OpenConfigKeysAsync(bool securityTab)
+        private async Task OpenConfigKeysAsync(bool securityTab, bool launcherTab = false)
         {
             try
             {
                 var dialog = new ConfigKeysDialog(_repoRoot, _config, _env);
-                if (securityTab) dialog.MainTabs.SelectedIndex = 1;
+                if (launcherTab) dialog.MainTabs.SelectedIndex = 2;
+                else if (securityTab) dialog.MainTabs.SelectedIndex = 1;
                 ShowOwned(dialog);
 
                 if (dialog.LauncherConfigChanged)
                 {
                     _config = LauncherConfig.Load(_config.ConfigFilePath);
+                    _expandedWidth = Math.Max(CompactWidth, _config.ExpandedWindowWidth);
+                    _expandedHeight = Math.Max(ExpandedMinHeight, _config.ExpandedWindowHeight);
+                    _appliedExpanded = false;
                     await ApplyConfigAsync();
                 }
 
@@ -698,11 +827,11 @@ namespace ZenLauncher
             var state = EffectiveState;
             if (state is BotLifecycleState.Offline or BotLifecycleState.Crashed)
             {
-                OperationStatusText.Text = "Saved. Nothing is running, so there is nothing to restart.";
+                SetStatus("Saved. Nothing is running, so there is nothing to restart.");
             }
             else if (!_config.IsCloudMode && state == BotLifecycleState.Maintenance)
             {
-                OperationStatusText.Text = "Saved. Changes apply when you resume the bot.";
+                SetStatus("Saved. Changes apply when you resume the bot.");
             }
             else
             {
@@ -752,7 +881,7 @@ namespace ZenLauncher
                     Add("Start", () => Start_Click(this, args), idle && offline);
                     Add("Stop", () => Stop_Click(this, args), StopButton.IsEnabled);
                     Add("Restart", () => Restart_Click(this, args), idle && !offline);
-                    Add("Maintenance…", () => Maintenance_Click(this, args), MaintenanceButton.IsEnabled);
+                    Add("Maintenance…", () => Maintenance_Click(this, args), MaintenanceMenuItem.IsEnabled);
                     Add("Wake", () => Start_Click(this, args), idle && state == BotLifecycleState.Standby);
                     menu.Items.Add(new Separator());
                     Add("Open Discord", () => OpenExternal("https://discord.com/app"));
@@ -805,11 +934,11 @@ namespace ZenLauncher
             try
             {
                 Clipboard.SetText(text);
-                OperationStatusText.Text = "Copied to clipboard.";
+                SetStatus("Copied to clipboard.");
             }
             catch (System.Runtime.InteropServices.ExternalException)
             {
-                OperationStatusText.Text = "The clipboard is busy. Try again.";
+                SetStatus("The clipboard is busy. Try again.");
             }
         }
 
@@ -1015,39 +1144,110 @@ namespace ZenLauncher
 
         private void Console_Click(object sender, RoutedEventArgs e) => SetConsoleExpanded(!_expanded);
 
-        private void LastEventStrip_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => SetConsoleExpanded(true);
-
         private void SetConsoleExpanded(bool expanded, bool persist = true)
         {
             if (expanded == _expanded) return;
+
+            CaptureExpandedSize();
+            if (!expanded && WindowState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+            }
+
             _expanded = expanded;
-
-            if (!expanded)
-            {
-                if (WindowState == WindowState.Maximized) WindowState = WindowState.Normal;
-                if (IsLoaded) _expandedHeight = Math.Max(ExpandedMinHeight, ActualHeight);
-                ConsolePanel.Visibility = Visibility.Collapsed;
-                LastEventStrip.Visibility = Visibility.Visible;
-                DrawerRow.Height = GridLength.Auto;
-                MinHeight = CollapsedMinHeight;
-                Height = CollapsedHeight;
-            }
-            else
-            {
-                ConsolePanel.Visibility = Visibility.Visible;
-                LastEventStrip.Visibility = Visibility.Collapsed;
-                DrawerRow.Height = new GridLength(1, GridUnitType.Star);
-                if (WindowState == WindowState.Normal) Height = _expandedHeight;
-                MinHeight = ExpandedMinHeight;
-                if (_autoScroll) Dispatcher.BeginInvoke(new Action(ScrollToEnd), DispatcherPriority.Loaded);
-            }
-
             if (persist)
             {
                 _config.ConsoleExpanded = expanded;
-                _config.ExpandedWindowHeight = _expandedHeight;
+                _config.ExpandedWindowWidth = Math.Max(CompactWidth, _expandedWidth);
+                _config.ExpandedWindowHeight = Math.Max(ExpandedMinHeight, _expandedHeight);
                 SaveConfig();
             }
+
+            ApplyDisplay();
+            if (expanded && _autoScroll)
+            {
+                Dispatcher.BeginInvoke(new Action(ScrollToEnd), DispatcherPriority.Loaded);
+            }
+        }
+
+        // Owns all config-driven visibility and the compact/expanded window sizing.
+        private void ApplyDisplay()
+        {
+            var display = _config.Display;
+
+            ModeSwitchPanel.Visibility = display.ShowModeSwitch ? Visibility.Visible : Visibility.Collapsed;
+            ToolsPanel.Visibility = display.ShowTools ? Visibility.Visible : Visibility.Collapsed;
+            DetailsPanel.Visibility = display.ShowDetails ? Visibility.Visible : Visibility.Collapsed;
+
+            var toolsInMenu = !display.ShowTools;
+            ToolsSeparator.Visibility = toolsInMenu ? Visibility.Visible : Visibility.Collapsed;
+            TasksMenuItem.Visibility = toolsInMenu ? Visibility.Visible : Visibility.Collapsed;
+            BotSettingsMenuItem.Visibility = toolsInMenu ? Visibility.Visible : Visibility.Collapsed;
+            ConfigMenuItem.Visibility = toolsInMenu ? Visibility.Visible : Visibility.Collapsed;
+
+            ConsolePanel.Visibility = _expanded ? Visibility.Visible : Visibility.Collapsed;
+            LastEventText.Visibility = !_expanded && display.ShowLastEvent ? Visibility.Visible : Visibility.Collapsed;
+            ConsoleChevron.Text = _expanded ? "\uE70E" : "\uE70D";
+            DrawerRow.Height = _expanded ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+
+            _cardsView?.Refresh();
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShowTechnicalDetails)));
+
+            if (WindowState == WindowState.Maximized)
+            {
+                _appliedExpanded = _expanded;
+                return;
+            }
+
+            var workArea = SystemParameters.WorkArea;
+            var maxHeight = Math.Max(ExpandedMinHeight, workArea.Height - 24);
+            var maxWidth = Math.Max(CompactWidth, workArea.Width - 24);
+            var minHeight = Math.Min(ExpandedMinHeight, maxHeight);
+
+            if (_expanded)
+            {
+                SizeToContent = SizeToContent.Manual;
+                ResizeMode = ResizeMode.CanResize;
+                MaxHeight = double.PositiveInfinity;
+                if (_appliedExpanded != true)
+                {
+                    Width = Math.Min(Math.Max(_expandedWidth, CompactWidth), maxWidth);
+                    Height = Math.Min(Math.Max(_expandedHeight, ExpandedMinHeight), maxHeight);
+                }
+                MinHeight = minHeight;
+                _appliedExpanded = true;
+            }
+            else
+            {
+                MinHeight = 0;
+                MaxHeight = maxHeight;
+                ResizeMode = ResizeMode.CanMinimize;
+                Width = CompactWidth;
+                SizeToContent = SizeToContent.Height;
+                _appliedExpanded = false;
+            }
+        }
+
+        private void SetStatus(string? text)
+        {
+            _status = string.IsNullOrWhiteSpace(text) ? null : text;
+            HeroDetailText.Text = _status ?? _detail;
+            _statusTimer.Stop();
+            if (_status != null) _statusTimer.Start();
+        }
+
+        private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            IsConsoleWide = ActualWidth >= 600;
+
+            if (!IsLoaded || WindowState != WindowState.Normal) return;
+            var workArea = SystemParameters.WorkArea;
+            if (Top + ActualHeight <= workArea.Bottom) return;
+
+            var screen = System.Windows.Forms.Screen.FromHandle(
+                new System.Windows.Interop.WindowInteropHelper(this).Handle);
+            if (!ReferenceEquals(screen, System.Windows.Forms.Screen.PrimaryScreen)) return;
+            Top = Math.Max(workArea.Top, workArea.Bottom - ActualHeight);
         }
 
         private void OnPreviewKeyDown(object sender, KeyEventArgs e)
@@ -1072,6 +1272,11 @@ namespace ZenLauncher
         {
             if (value is not LogLineEntry entry) return string.Empty;
             if (parameter as string == "level") return entry.Level.ToString().ToUpperInvariant();
+            if (parameter as string == "time")
+            {
+                var timestamp = entry.TimestampText ?? string.Empty;
+                return timestamp.Length >= 8 ? timestamp.Substring(timestamp.Length - 8) : timestamp;
+            }
             // ToArray snapshots the list, which the tail thread may still be appending to.
             return string.Join(Environment.NewLine, entry.StackTraceLines.ToArray());
         }

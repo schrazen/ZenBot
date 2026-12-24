@@ -169,7 +169,7 @@
                             <TextBlock Text="Opening raw zen.env or security.env displays Discord tokens, API keys, and Vault secrets in plaintext. Only unlock when making bulk edits."
                                        FontSize="12" Foreground="{StaticResource TextMuted}" TextAlignment="Center" TextWrapping="Wrap" Margin="0,0,0,16"/>
                             <Button Content="Unlock Raw Editor (Exposes Secrets)"
-                                    Style="{StaticResource SolidAmberButtonStyle}"
+                                    Style="{StaticResource DangerButtonStyle}"
                                     Padding="16,9"
                                     HorizontalAlignment="Center"
                                     Click="UnlockRawButton_Click"/>
@@ -211,9 +211,9 @@
         <DockPanel Grid.Row="2" Margin="0,14,0,0">
             <TextBlock x:Name="StatusText" Text="" FontSize="11.5" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="Cancel" Style="{StaticResource SolidDarkSlateButtonStyle}" Padding="14,7" Margin="0,0,8,0" Click="CancelButton_Click"/>
-                <Button Content="Save" Style="{StaticResource SolidTealButtonStyle}" Padding="14,7" Margin="0,0,8,0" Click="SaveButton_Click"/>
-                <Button Content="Save &amp; Restart" Style="{StaticResource SolidIndigoButtonStyle}" Padding="14,7" Click="SaveAndRestartButton_Click"/>
+                <Button Content="Cancel" Style="{StaticResource QuietButtonStyle}" Padding="14,7" Margin="0,0,8,0" Click="CancelButton_Click"/>
+                <Button Content="Save" Padding="14,7" Margin="0,0,8,0" Click="SaveButton_Click"/>
+                <Button Content="Save &amp; Restart" Style="{StaticResource PrimaryButtonStyle}" Padding="14,7" Click="SaveAndRestartButton_Click"/>
             </StackPanel>
         </DockPanel>
     </Grid>

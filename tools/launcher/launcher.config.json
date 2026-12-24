@@ -10,10 +10,19 @@
     "Fixing an issue \u2014 back shortly",
     "Taking a quick break \u2014 back later"
   ],
-  "consoleExpanded": true,
-  "expandedWindowHeight": 700,
+  "consoleExpanded": false,
+  "expandedWindowWidth": 400,
+  "expandedWindowHeight": 640,
   "fastPollMs": 2500,
   "slowPollMs": 15000,
+  "display": {
+    "showTools": true,
+    "showDetails": false,
+    "showTechnicalDetails": false,
+    "showUnusedFeatures": false,
+    "showLastEvent": false,
+    "showModeSwitch": false
+  },
   "editableConfigFiles": [
     {
       "id": "zen-env",

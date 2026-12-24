@@ -66,8 +66,20 @@ namespace ZenLauncher.Models
         public string? Note { get; set; }
     }
 
+    public class LauncherDisplayOptions
+    {
+        public bool ShowTools { get; set; } = true;
+        public bool ShowDetails { get; set; }
+        public bool ShowTechnicalDetails { get; set; }
+        public bool ShowUnusedFeatures { get; set; }
+        public bool ShowLastEvent { get; set; }
+        public bool ShowModeSwitch { get; set; }
+    }
+
     public class LauncherConfig
     {
+        private bool _loadFailed;
+
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -84,10 +96,12 @@ namespace ZenLauncher.Models
         public bool MinimizeToTray { get; set; } = true;
         public string LastMaintenanceReason { get; set; } = "Upgrading systems & applying improvements";
         public List<string> MaintenancePresets { get; set; } = new List<string>();
-        public bool ConsoleExpanded { get; set; } = true;
-        public double ExpandedWindowHeight { get; set; } = 700.0;
+        public bool ConsoleExpanded { get; set; }
+        public double ExpandedWindowWidth { get; set; } = 400.0;
+        public double ExpandedWindowHeight { get; set; } = 640.0;
         public int FastPollMs { get; set; } = 2500;
         public int SlowPollMs { get; set; } = 15000;
+        public LauncherDisplayOptions Display { get; set; } = new LauncherDisplayOptions();
         public List<EditableConfigFile> EditableConfigFiles { get; set; } = new List<EditableConfigFile>();
         public List<TaskItemDefinition> Tasks { get; set; } = new List<TaskItemDefinition>();
 
@@ -107,6 +121,7 @@ namespace ZenLauncher.Models
             WorkspaceRoot = NormalizeText(WorkspaceRoot, "../..");
             Mode = NormalizeText(Mode, "local");
             LastMaintenanceReason = NormalizeText(LastMaintenanceReason, "Upgrading systems & applying improvements");
+            Display ??= new LauncherDisplayOptions();
 
             MaintenancePresets ??= new List<string>();
             MaintenancePresets = MaintenancePresets
@@ -114,9 +129,14 @@ namespace ZenLauncher.Models
                 .Select(preset => preset.Trim())
                 .ToList();
 
+            if (double.IsNaN(ExpandedWindowWidth) || double.IsInfinity(ExpandedWindowWidth) || ExpandedWindowWidth <= 0)
+            {
+                ExpandedWindowWidth = 400.0;
+            }
+
             if (double.IsNaN(ExpandedWindowHeight) || double.IsInfinity(ExpandedWindowHeight) || ExpandedWindowHeight <= 0)
             {
-                ExpandedWindowHeight = 700.0;
+                ExpandedWindowHeight = 640.0;
             }
 
             if (FastPollMs <= 0)
@@ -220,14 +240,17 @@ namespace ZenLauncher.Models
                 catch (JsonException)
                 {
                     config = new LauncherConfig();
+                    config._loadFailed = true;
                 }
                 catch (IOException)
                 {
                     config = new LauncherConfig();
+                    config._loadFailed = true;
                 }
                 catch (UnauthorizedAccessException)
                 {
                     config = new LauncherConfig();
+                    config._loadFailed = true;
                 }
             }
             else
@@ -243,6 +266,12 @@ namespace ZenLauncher.Models
 
         public void Save()
         {
+            if (_loadFailed)
+            {
+                throw new InvalidOperationException(
+                    "Refusing to overwrite launcher.config.json because it failed to load. Fix or restore the file, then restart the launcher.");
+            }
+
             Normalize();
 
             if (string.IsNullOrWhiteSpace(ConfigFilePath))
@@ -351,7 +380,35 @@ namespace ZenLauncher.Models
                 Directory.CreateDirectory(directory);
             }
 
-            File.WriteAllText(path, content, new UTF8Encoding(false));
+            var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(tempPath, content, new UTF8Encoding(false));
+                if (File.Exists(path))
+                {
+                    File.Replace(tempPath, path, null);
+                }
+                else
+                {
+                    File.Move(tempPath, path);
+                }
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
         }
     }
 
@@ -386,6 +443,7 @@ namespace ZenLauncher.Models
         private string _title = string.Empty;
         private string _stateText = string.Empty;
         private string _detail = string.Empty;
+        private string _technicalDetail = string.Empty;
         private string _toolTipText = string.Empty;
         private string _stateColorHex = "#94A3B8";
         private string _borderAccentHex = "#334155";
@@ -414,6 +472,12 @@ namespace ZenLauncher.Models
         {
             get => _detail;
             set => SetProperty(ref _detail, value ?? string.Empty);
+        }
+
+        public string TechnicalDetail
+        {
+            get => _technicalDetail;
+            set => SetProperty(ref _technicalDetail, value ?? string.Empty);
         }
 
         public string ToolTipText
@@ -705,6 +769,9 @@ namespace ZenLauncher.Models
         public bool IsOk { get; set; }
         public bool IsWarning { get; set; }
         public string Guidance { get; set; } = string.Empty;
+        public string FixLabel { get; set; } = string.Empty;
+        public string FixAction { get; set; } = string.Empty;
+        public string FixTarget { get; set; } = string.Empty;
     }
 
     public class SetupSummary

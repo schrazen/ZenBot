@@ -2,46 +2,141 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:ZenLauncher"
-        Title="ZenBot Control Center"
-        Width="980" Height="700" MinWidth="900" MinHeight="600"
+        Title="ZenBot"
+        Width="400" MinWidth="400" SizeToContent="Height" ResizeMode="CanMinimize"
         WindowStartupLocation="CenterScreen"
         Icon="pack://application:,,,/Assets/app.ico"
         Background="{StaticResource BgPrimary}"
         Foreground="{StaticResource TextPrimary}"
-        FontFamily="{StaticResource AppFontFamily}">
+        FontFamily="{StaticResource AppFontFamily}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <Window.Resources>
         <local:LogTextConverter x:Key="LogText"/>
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
 
         <Style x:Key="GlyphStyle" TargetType="TextBlock">
             <Setter Property="FontFamily" Value="{StaticResource IconFontFamily}"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Margin" Value="0,0,8,0"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Margin" Value="0,0,7,0"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
 
         <Style x:Key="ActionLabelStyle" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="White"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
 
-        <Style x:Key="PauseToggleStyle" TargetType="ToggleButton">
+        <Style x:Key="QuietToggleStyle" TargetType="ToggleButton">
             <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
             <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="10,4"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ToggleButton">
-                        <Border x:Name="border" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
-                                BorderThickness="1" CornerRadius="6" Padding="10,4">
+                        <Border x:Name="border" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderSubtle}"
+                                BorderThickness="1" CornerRadius="6" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource BrandAccent}"/>
+                                <Setter TargetName="border" Property="Background" Value="{StaticResource BgHover}"/>
                             </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="border" Property="Background" Value="#B45309"/>
+                                <Setter TargetName="border" Property="Background" Value="{StaticResource BgSelected}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource TextSecondary}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Quiet neutral segmented control for the optional header mode switch. -->
+        <Style x:Key="ModeSegmentLeftStyle" TargetType="{x:Type Button}">
+            <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}"/>
+            <Setter Property="Background" Value="{StaticResource BgSurface}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+            <Setter Property="BorderThickness" Value="1,1,0,1"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="border"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6,0,0,6"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="{StaticResource BgHover}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource TextTertiary}"/>
+                            </Trigger>
+                            <Trigger Property="Tag" Value="Active">
+                                <Setter TargetName="border" Property="Background" Value="{StaticResource BgSelected}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+                                <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource FocusRing}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="border" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ModeSegmentRightStyle" TargetType="{x:Type Button}">
+            <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}"/>
+            <Setter Property="Background" Value="{StaticResource BgSurface}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+            <Setter Property="BorderThickness" Value="1,1,1,1"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="border"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0,6,6,0"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="{StaticResource BgHover}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource TextTertiary}"/>
+                            </Trigger>
+                            <Trigger Property="Tag" Value="Active">
+                                <Setter TargetName="border" Property="Background" Value="{StaticResource BgSelected}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+                                <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource FocusRing}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="border" Property="Opacity" Value="0.45"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -61,7 +156,7 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="selection" Property="BorderBrush" Value="{StaticResource BrandAccent}"/>
+                                <Setter TargetName="selection" Property="BorderBrush" Value="{StaticResource TextSecondary}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -70,255 +165,339 @@
         </Style>
     </Window.Resources>
 
-    <Grid>
+    <Grid x:Name="RootLayout">
         <Grid.RowDefinitions>
-            <RowDefinition Height="64"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="36"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition x:Name="DrawerRow" Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition x:Name="DrawerRow" Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Header -->
-        <Border Grid.Row="0" Background="{StaticResource BgHeader}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1">
-            <DockPanel Margin="18,0" LastChildFill="True">
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="ModeLocalButton" Content="Local PC" Style="{StaticResource SegmentedLeftButtonStyle}" Click="ModeLocal_Click"/>
-                        <Button x:Name="ModeCloudButton" Content="Cloud Companion" Style="{StaticResource SegmentedRightButtonStyle}" Click="ModeCloud_Click"/>
-                    </StackPanel>
-                    <Border Background="{StaticResource BgPrimary}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
-                            CornerRadius="12" Padding="10,4" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal">
-                            <Ellipse x:Name="PillDot" Width="8" Height="8" Margin="0,0,6,0" Fill="{StaticResource StateOffline}"/>
-                            <TextBlock x:Name="PillText" Text="OFFLINE" FontSize="11" FontWeight="Bold"/>
-                        </StackPanel>
-                    </Border>
-                    <Button Style="{StaticResource CompactButtonStyle}" Margin="8,0,0,0" VerticalAlignment="Center" Click="Setup_Click">
-                        <StackPanel Orientation="Horizontal">
-                            <Ellipse x:Name="SetupDot" Width="8" Height="8" Margin="0,0,6,0" Fill="{StaticResource StateOffline}" VerticalAlignment="Center"/>
-                            <TextBlock Text="Setup"/>
-                        </StackPanel>
-                    </Button>
-                    <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-                        <CheckBox x:Name="AutostartCheck" Content="Start at login" FontSize="11.5" Margin="0,0,0,4" Click="Autostart_Click"/>
-                        <CheckBox x:Name="TrayCheck" Content="Close to tray" FontSize="11.5" Click="TrayCheck_Click"/>
-                    </StackPanel>
+        <!-- Seamless hero: transparent so the Win11 titlebar joins the canvas. -->
+        <Grid Grid.Row="0" Background="Transparent">
+            <Grid Margin="16,12,10,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <Ellipse x:Name="HeroDot" Grid.Column="0" Width="10" Height="10" Margin="0,9,12,0"
+                         VerticalAlignment="Top" Fill="{StaticResource StateOffline}"/>
+
+                <StackPanel Grid.Column="1">
+                    <TextBlock x:Name="HeroStateText" Text="Offline" FontSize="20" FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="HeroDetailText" Text="Local PC · not running" FontSize="12"
+                               Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis"
+                               Margin="0,2,8,0" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                 </StackPanel>
 
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Grid Width="40" Height="40">
-                        <Border Width="38" Height="38" CornerRadius="8" Background="{StaticResource BgPrimary}"
-                                HorizontalAlignment="Left" VerticalAlignment="Top">
-                            <Image Source="pack://application:,,,/Assets/app-icon.png" Margin="5"/>
-                        </Border>
-                        <Ellipse x:Name="LogoDot" Width="10" Height="10" HorizontalAlignment="Right" VerticalAlignment="Bottom"
-                                 Stroke="{StaticResource BgHeader}" StrokeThickness="1.5" Fill="{StaticResource StateOffline}"/>
-                    </Grid>
-                    <StackPanel Margin="10,0,8,0" VerticalAlignment="Center">
-                        <TextBlock Text="ZenBot" FontSize="17" FontWeight="SemiBold"/>
-                        <TextBlock x:Name="SubtitleText" Text="Local PC · offline" FontSize="11" Foreground="{StaticResource TextMuted}"
-                                   TextTrimming="CharacterEllipsis"/>
-                    </StackPanel>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top">
+                    <Button x:Name="SetupButton" Style="{StaticResource QuietButtonStyle}" Width="32" Height="32"
+                            Padding="0" Margin="0,0,2,0" Click="Setup_Click" Visibility="Collapsed"
+                            ToolTip="Setup check" AutomationProperties.Name="Setup check">
+                        <TextBlock x:Name="SetupIcon" Text="&#xE7BA;" FontFamily="{StaticResource IconFontFamily}"
+                                   FontSize="15" Foreground="{StaticResource StateOffline}"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
+                    <Button x:Name="SettingsButton" Style="{StaticResource QuietButtonStyle}" Width="32" Height="32"
+                            Padding="0" Margin="0,0,2,0" Click="Settings_Click" ToolTip="Launcher settings"
+                            AutomationProperties.Name="Launcher settings">
+                        <TextBlock Text="&#xE713;" FontFamily="{StaticResource IconFontFamily}" FontSize="15"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
+                    <Button x:Name="OverflowButton" Style="{StaticResource QuietButtonStyle}" Width="32" Height="32"
+                            Padding="0" Click="Overflow_Click" ToolTip="More actions"
+                            AutomationProperties.Name="More actions">
+                        <Button.ContextMenu>
+                            <ContextMenu x:Name="OverflowMenu">
+                                <MenuItem x:Name="MaintenanceMenuItem" Header="Maintenance…" Click="Maintenance_Click"/>
+                                <MenuItem Header="Check setup…" Click="Setup_Click"/>
+                                <Separator x:Name="ToolsSeparator"/>
+                                <MenuItem x:Name="TasksMenuItem" Header="Tasks…" Click="Tasks_Click"/>
+                                <MenuItem x:Name="BotSettingsMenuItem" Header="Bot Settings…" Click="BotSettings_Click"/>
+                                <MenuItem x:Name="ConfigMenuItem" Header="Config &amp; Keys…" Click="ConfigKeys_Click"/>
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                        <TextBlock Text="&#xE712;" FontFamily="{StaticResource IconFontFamily}" FontSize="15"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
                 </StackPanel>
-            </DockPanel>
+            </Grid>
+            <ProgressBar x:Name="OperationProgress" Height="2" VerticalAlignment="Bottom" Visibility="Hidden"/>
+        </Grid>
+
+        <!-- Optional bot location switch (hidden by default). -->
+        <UniformGrid x:Name="ModeSwitchPanel" Grid.Row="1" Rows="1" Margin="14,0,14,10" Height="32"
+                     Visibility="Collapsed" ToolTip="Bot location">
+            <Button x:Name="ModeLocalButton" Content="Local PC"
+                    Style="{StaticResource ModeSegmentLeftStyle}"
+                    AutomationProperties.Name="Use Local PC mode"
+                    Click="ModeLocal_Click"/>
+            <Button x:Name="ModeCloudButton" Content="Cloud Companion"
+                    Style="{StaticResource ModeSegmentRightStyle}"
+                    AutomationProperties.Name="Use Cloud Companion mode"
+                    Click="ModeCloud_Click"/>
+        </UniformGrid>
+
+        <!-- State-driven primary actions. -->
+        <UniformGrid Grid.Row="2" Rows="1" Margin="10,0">
+            <Button x:Name="StartButton" Style="{StaticResource PrimaryButtonStyle}" Height="36" Margin="4,0"
+                    Padding="8,0" Click="Start_Click" ToolTipService.ShowOnDisabled="True">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE768;" Style="{StaticResource GlyphStyle}"/>
+                    <TextBlock x:Name="StartLabel" Text="Start Bot" Style="{StaticResource ActionLabelStyle}"/>
+                </StackPanel>
+            </Button>
+            <Button x:Name="RestartButton" Height="36" Margin="4,0" Padding="8,0" Click="Restart_Click"
+                    ToolTipService.ShowOnDisabled="True">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE72C;" Style="{StaticResource GlyphStyle}"/>
+                    <TextBlock x:Name="RestartLabel" Text="Restart" Style="{StaticResource ActionLabelStyle}"/>
+                </StackPanel>
+            </Button>
+            <Button x:Name="StopButton" Height="36" Margin="4,0" Padding="8,0" Click="Stop_Click"
+                    ToolTipService.ShowOnDisabled="True">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE71A;" Style="{StaticResource GlyphStyle}"/>
+                    <TextBlock x:Name="StopLabel" Text="Stop" Style="{StaticResource ActionLabelStyle}"/>
+                </StackPanel>
+            </Button>
+        </UniformGrid>
+
+        <!-- Quiet tool shortcuts (hidden by default via settings). -->
+        <UniformGrid x:Name="ToolsPanel" Grid.Row="3" Rows="1" Margin="10,4,10,0">
+            <Button Style="{StaticResource QuietButtonStyle}" Height="32" Margin="0" Padding="4,0"
+                    Click="Tasks_Click" ToolTip="Tasks">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE9D5;" Style="{StaticResource GlyphStyle}"/>
+                    <TextBlock Text="Tasks" Style="{StaticResource ActionLabelStyle}"/>
+                </StackPanel>
+            </Button>
+            <Button Style="{StaticResource QuietButtonStyle}" Height="32" Margin="0" Padding="4,0"
+                    Click="BotSettings_Click" ToolTip="Bot Settings">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE77B;" Style="{StaticResource GlyphStyle}"/>
+                    <TextBlock Text="Bot Settings" Style="{StaticResource ActionLabelStyle}"/>
+                </StackPanel>
+            </Button>
+            <Button Style="{StaticResource QuietButtonStyle}" Height="32" Margin="0" Padding="4,0"
+                    Click="ConfigKeys_Click" ToolTip="Config &amp; Keys">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE713;" Style="{StaticResource GlyphStyle}"/>
+                    <TextBlock Text="Config &amp; Keys" Style="{StaticResource ActionLabelStyle}"/>
+                </StackPanel>
+            </Button>
+        </UniformGrid>
+
+        <!-- Optional status details (hidden by default). -->
+        <Border x:Name="DetailsPanel" Grid.Row="4" Margin="14,10,14,0" CornerRadius="8" MinHeight="134"
+                Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                Visibility="Collapsed">
+            <ItemsControl x:Name="CardsControl" Focusable="False">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Border Height="44" Padding="12,0" Background="Transparent" Cursor="Hand"
+                                ToolTip="{Binding ToolTipText}"
+                                MouseLeftButtonDown="Card_MouseLeftButtonDown"
+                                ContextMenuOpening="Card_ContextMenuOpening">
+                            <Border.ContextMenu>
+                                <ContextMenu/>
+                            </Border.ContextMenu>
+                            <Grid VerticalAlignment="Center">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Grid Grid.Row="0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Ellipse Grid.Column="0" Width="8" Height="8" Fill="{Binding StateColorHex}"
+                                             VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="11"
+                                               Foreground="{StaticResource TextSecondary}"
+                                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Grid.Column="2" Text="{Binding StateText}" FontSize="12"
+                                               FontWeight="SemiBold" Margin="8,0,0,0"
+                                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                </Grid>
+                                <Grid Grid.Row="1" Margin="0,2,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{Binding Detail}" FontSize="11"
+                                               Foreground="{StaticResource TextSecondary}"
+                                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding TechnicalDetail}" FontSize="11"
+                                               Foreground="{StaticResource TextSecondary}" Margin="8,0,0,0"
+                                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                               Visibility="{Binding ShowTechnicalDetails, RelativeSource={RelativeSource AncestorType={x:Type local:MainWindow}}, Converter={StaticResource BoolToVis}}"/>
+                                </Grid>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
         </Border>
 
-        <!-- Status cards -->
-        <ItemsControl x:Name="CardsControl" Grid.Row="1" Margin="14,8,14,0" Height="84" Focusable="False">
-            <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                    <UniformGrid Columns="4" Rows="1"/>
-                </ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
-            <ItemsControl.ItemTemplate>
-                <DataTemplate>
-                    <Border Margin="4,0" Padding="12,8" CornerRadius="8" Cursor="Hand"
-                            Background="{StaticResource BgCard}" BorderBrush="{Binding BorderAccentHex}" BorderThickness="1"
-                            ToolTip="{Binding ToolTipText}"
-                            MouseLeftButtonDown="Card_MouseLeftButtonDown"
-                            ContextMenuOpening="Card_ContextMenuOpening">
-                        <Border.ContextMenu>
-                            <ContextMenu/>
-                        </Border.ContextMenu>
-                        <StackPanel>
-                            <DockPanel>
-                                <Ellipse DockPanel.Dock="Right" Width="9" Height="9" Fill="{Binding StateColorHex}"/>
-                                <TextBlock Text="{Binding Title}" FontSize="10.5" Foreground="{StaticResource TextMuted}" TextTrimming="CharacterEllipsis"/>
-                            </DockPanel>
-                            <TextBlock Text="{Binding StateText}" FontSize="15" FontWeight="Bold" Margin="0,3,0,2" TextTrimming="CharacterEllipsis"/>
-                            <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="{StaticResource TextMuted}" TextTrimming="CharacterEllipsis"/>
-                        </StackPanel>
-                    </Border>
-                </DataTemplate>
-            </ItemsControl.ItemTemplate>
-        </ItemsControl>
-
-        <!-- Progress strip -->
-        <Grid Grid.Row="2" Margin="18,0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="2*"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <TextBlock x:Name="OperationStatusText" Text="Ready" FontSize="11.5" Foreground="{StaticResource TextMuted}"
-                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
-            <ProgressBar x:Name="OperationProgress" Grid.Column="1" Height="6" VerticalAlignment="Center" Visibility="Hidden"/>
-        </Grid>
-
-        <!-- Action buttons -->
-        <StackPanel Grid.Row="3" Margin="14,0">
-            <UniformGrid Columns="4" Height="46">
-                <Button x:Name="StartButton" Margin="4,0" Style="{StaticResource SolidEmeraldButtonStyle}" Click="Start_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE768;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock x:Name="StartLabel" Text="Start Bot" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-                <Button x:Name="StopButton" Margin="4,0" Style="{StaticResource SolidRoseButtonStyle}" Click="Stop_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE71A;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock x:Name="StopLabel" Text="Stop" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-                <Button x:Name="RestartButton" Margin="4,0" Style="{StaticResource SolidIndigoButtonStyle}" Click="Restart_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE72C;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock x:Name="RestartLabel" Text="Restart" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-                <Button x:Name="MaintenanceButton" Margin="4,0" Style="{StaticResource SolidAmberButtonStyle}" Click="Maintenance_Click"
-                        ToolTipService.ShowOnDisabled="True">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE90F;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock x:Name="MaintenanceLabel" Text="Maintenance…" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-            </UniformGrid>
-            <UniformGrid Columns="4" Height="44" Margin="0,8,0,0">
-                <Button Margin="4,0" Style="{StaticResource SolidVioletButtonStyle}" Click="Tasks_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE9D5;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock Text="Tasks" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-                <Button Margin="4,0" Style="{StaticResource SolidTealButtonStyle}" Click="BotSettings_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE77B;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock Text="Bot Settings" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-                <Button Margin="4,0" Style="{StaticResource SolidDarkSlateButtonStyle}" Click="ConfigKeys_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE713;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock Text="Config &amp; Keys" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-                <Button Margin="4,0" Style="{StaticResource SolidDarkSlateButtonStyle}" Click="Console_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE756;" Style="{StaticResource GlyphStyle}"/>
-                        <TextBlock Text="Console" Style="{StaticResource ActionLabelStyle}"/>
-                    </StackPanel>
-                </Button>
-            </UniformGrid>
-        </StackPanel>
-
-        <!-- Console drawer -->
-        <Grid Grid.Row="4" Margin="18,8,18,6">
-            <Border x:Name="LastEventStrip" Height="30" VerticalAlignment="Top" Visibility="Collapsed" Cursor="Hand"
-                    Background="{StaticResource BgConsole}" CornerRadius="6" Padding="10,0"
-                    MouseLeftButtonUp="LastEventStrip_MouseLeftButtonUp">
-                <TextBlock x:Name="LastEventText" Text="Last event: none yet" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5"
-                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-            </Border>
-
-            <Border x:Name="ConsolePanel" Background="{StaticResource BgConsole}" BorderBrush="{StaticResource BorderSubtle}"
-                    BorderThickness="1" CornerRadius="8">
-                <DockPanel Margin="8,6">
-                    <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-                        <TextBlock x:Name="AttachmentText" Text="Not running" FontSize="11" Foreground="{StaticResource TextMuted}"
-                                   TextTrimming="CharacterEllipsis" Margin="0,0,0,4"/>
-                        <DockPanel>
-                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                <ToggleButton x:Name="PauseButton" Content="Pause" Style="{StaticResource PauseToggleStyle}" Margin="6,0,0,0" Click="Pause_Click"/>
-                                <Button Content="Copy" Style="{StaticResource CompactButtonStyle}" Margin="6,0,0,0" Click="Copy_Click"
-                                        ToolTip="Copy selected rows, or everything shown (secrets redacted)"/>
-                                <Button Content="Clear" Style="{StaticResource CompactButtonStyle}" Margin="6,0,0,0" Click="Clear_Click"
-                                        ToolTip="Clear this view; the log file is not changed"/>
-                                <Button Content="Collapse" Style="{StaticResource CompactButtonStyle}" Margin="6,0,0,0" Click="Console_Click"/>
-                            </StackPanel>
-                            <ComboBox x:Name="LevelFilter" DockPanel.Dock="Left" Width="110" SelectedIndex="0" SelectionChanged="Filter_Changed">
-                                <ComboBoxItem Content="All"/>
-                                <ComboBoxItem Content="Warnings+"/>
-                                <ComboBoxItem Content="Errors"/>
-                            </ComboBox>
-                            <ComboBox x:Name="SourceFilter" DockPanel.Dock="Left" Width="100" Margin="6,0,0,0" SelectedIndex="0" SelectionChanged="Filter_Changed">
-                                <ComboBoxItem Content="All"/>
-                                <ComboBoxItem Content="bot"/>
-                                <ComboBoxItem Content="maint"/>
-                                <ComboBoxItem Content="bridge"/>
-                                <ComboBoxItem Content="launcher"/>
-                            </ComboBox>
-                            <Grid Margin="6,0,0,0">
-                                <TextBox x:Name="SearchBox" TextChanged="SearchBox_TextChanged" ToolTip="Search (Ctrl+F)"/>
-                                <TextBlock x:Name="SearchHint" Text="Search (Ctrl+F)" IsHitTestVisible="False" Margin="10,0,0,0"
-                                           VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMuted}"/>
-                            </Grid>
-                        </DockPanel>
-                    </StackPanel>
-
-                    <Grid>
-                        <ListBox x:Name="LogList" Background="Transparent" BorderThickness="0" SelectionMode="Extended"
-                                 ItemContainerStyle="{StaticResource LogRowStyle}"
-                                 FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5"
-                                 VirtualizingPanel.IsVirtualizing="True"
-                                 VirtualizingPanel.VirtualizationMode="Recycling"
-                                 VirtualizingPanel.ScrollUnit="Pixel"
-                                 ScrollViewer.CanContentScroll="True"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                 ScrollViewer.ScrollChanged="LogList_ScrollChanged"
-                                 PreviewMouseWheel="LogList_PreviewMouseWheel">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="3"/>
-                                            <ColumnDefinition Width="128"/>
-                                            <ColumnDefinition Width="58"/>
-                                            <ColumnDefinition Width="68"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="Auto"/>
-                                        </Grid.RowDefinitions>
-                                        <Rectangle Grid.RowSpan="2" Fill="{Binding LevelBarColorHex}"/>
-                                        <TextBlock Grid.Column="1" Margin="6,1,0,1" Text="{Binding TimestampText}" FontFamily="{StaticResource MonoFontFamily}" Foreground="{StaticResource TextMuted}"/>
-                                        <TextBlock Grid.Column="2" Margin="0,1" Text="{Binding Converter={StaticResource LogText}, ConverterParameter=level}" FontFamily="{StaticResource MonoFontFamily}" Foreground="{Binding LevelBarColorHex}"/>
-                                        <TextBlock Grid.Column="3" Margin="0,1" Text="{Binding Source, StringFormat='[{0}]'}" FontFamily="{StaticResource MonoFontFamily}" Foreground="{StaticResource BrandAccent}"/>
-                                        <TextBlock Grid.Column="4" Margin="0,1,6,1" Text="{Binding Message}" FontFamily="{StaticResource MonoFontFamily}" TextWrapping="Wrap"/>
-                                        <TextBlock Grid.Row="1" Grid.Column="4" Margin="0,0,6,2" Text="{Binding Converter={StaticResource LogText}, ConverterParameter=stack}" TextWrapping="Wrap">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-                                                    <Setter Property="Foreground" Value="{StaticResource TextMuted}"/>
-                                                    <Style.Triggers>
-                                                        <Trigger Property="Text" Value="">
-                                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                                        </Trigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-                                    </Grid>
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
-                        <Button x:Name="NewLinesButton" Style="{StaticResource SolidIndigoButtonStyle}" Visibility="Collapsed"
-                                HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,8" Padding="14,4"
-                                FontSize="11.5" Click="NewLines_Click"/>
-                    </Grid>
+        <!-- Console drawer handle. -->
+        <Border Grid.Row="5" Margin="0,8,0,0" Padding="6,4"
+                BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,1,0,0">
+            <Button x:Name="ConsoleToggleButton" Style="{StaticResource QuietButtonStyle}"
+                    Height="32" Padding="10,0" HorizontalContentAlignment="Stretch"
+                    Click="Console_Click" ToolTip="Show or hide the live console">
+                <DockPanel>
+                    <TextBlock x:Name="ConsoleChevron" DockPanel.Dock="Right" Text="&#xE70D;"
+                               FontFamily="{StaticResource IconFontFamily}" FontSize="10"
+                               VerticalAlignment="Center"/>
+                    <TextBlock DockPanel.Dock="Left" Text="&#xE756;" Style="{StaticResource GlyphStyle}"/>
+                    <TextBlock DockPanel.Dock="Left" Text="Console" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="LastEventText" Text="Last event: none yet" Margin="12,0"
+                               FontSize="11" FontFamily="{StaticResource MonoFontFamily}"
+                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                               Visibility="Collapsed"/>
                 </DockPanel>
-            </Border>
-        </Grid>
+            </Button>
+        </Border>
+
+        <!-- Console drawer (collapsed by default; LogList stays out of any outer ScrollViewer). -->
+        <Border x:Name="ConsolePanel" Grid.Row="6" Margin="12,0,12,12"
+                Background="{StaticResource BgConsole}" BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="8" Visibility="Collapsed">
+            <DockPanel Margin="8,6">
+                <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                    <Grid Margin="0,0,0,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="96"/>
+                            <ColumnDefinition Width="90"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="LevelFilter" Grid.Column="0" SelectedIndex="0"
+                                  SelectionChanged="Filter_Changed">
+                            <ComboBoxItem Content="All"/>
+                            <ComboBoxItem Content="Warnings+"/>
+                            <ComboBoxItem Content="Errors"/>
+                        </ComboBox>
+                        <ComboBox x:Name="SourceFilter" Grid.Column="1" SelectedIndex="0"
+                                  SelectionChanged="Filter_Changed">
+                            <ComboBoxItem Content="All"/>
+                            <ComboBoxItem Content="bot"/>
+                            <ComboBoxItem Content="maint"/>
+                            <ComboBoxItem Content="bridge"/>
+                            <ComboBoxItem Content="launcher"/>
+                        </ComboBox>
+                        <Grid Grid.Column="2" Margin="6,0,0,0">
+                            <TextBox x:Name="SearchBox" TextChanged="SearchBox_TextChanged" ToolTip="Search (Ctrl+F)"/>
+                            <TextBlock x:Name="SearchHint" Text="Search (Ctrl+F)" IsHitTestVisible="False"
+                                       Margin="10,0,0,0" VerticalAlignment="Center" FontSize="11.5"
+                                       Foreground="{StaticResource TextMuted}"/>
+                        </Grid>
+                    </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="AttachmentText" Grid.Column="0" Text="Not running" FontSize="11"
+                                   Foreground="{StaticResource TextMuted}" TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <ToggleButton x:Name="PauseButton" Content="Pause"
+                                          Style="{StaticResource QuietToggleStyle}" Click="Pause_Click"/>
+                            <Button Content="Copy" Style="{StaticResource CompactButtonStyle}" Margin="6,0,0,0"
+                                    Click="Copy_Click" ToolTip="Copy selected rows, or everything shown (secrets redacted)"/>
+                            <Button Content="Clear" Style="{StaticResource CompactButtonStyle}" Margin="6,0,0,0"
+                                    Click="Clear_Click" ToolTip="Clear this view; the log file is not changed"/>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+
+                <Grid>
+                    <ListBox x:Name="LogList" Background="Transparent" BorderThickness="0" SelectionMode="Extended"
+                             ItemContainerStyle="{StaticResource LogRowStyle}"
+                             FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5"
+                             VirtualizingPanel.IsVirtualizing="True"
+                             VirtualizingPanel.VirtualizationMode="Recycling"
+                             VirtualizingPanel.ScrollUnit="Pixel"
+                             ScrollViewer.CanContentScroll="True"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.ScrollChanged="LogList_ScrollChanged"
+                             PreviewMouseWheel="LogList_PreviewMouseWheel">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid ToolTip="{Binding RawLine}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="3"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <Rectangle Grid.RowSpan="2" Fill="{Binding LevelBarColorHex}"/>
+                                    <TextBlock Grid.Column="1" Margin="6,1,0,1"
+                                               FontFamily="{StaticResource MonoFontFamily}"
+                                               Foreground="{StaticResource TextMuted}">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Text" Value="{Binding TimestampText}"/>
+                                                <Setter Property="Width" Value="128"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsConsoleWide, RelativeSource={RelativeSource AncestorType={x:Type local:MainWindow}}}" Value="False">
+                                                        <Setter Property="Text" Value="{Binding TimestampText, Converter={StaticResource LogText}, ConverterParameter=time}"/>
+                                                        <Setter Property="Width" Value="56"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                    <TextBlock Grid.Column="2" Width="58" Margin="0,1"
+                                               Text="{Binding Converter={StaticResource LogText}, ConverterParameter=level}"
+                                               FontFamily="{StaticResource MonoFontFamily}"
+                                               Foreground="{StaticResource TextMuted}"
+                                               Visibility="{Binding IsConsoleWide, RelativeSource={RelativeSource AncestorType={x:Type local:MainWindow}}, Converter={StaticResource BoolToVis}}"/>
+                                    <TextBlock Grid.Column="3" Width="68" Margin="0,1"
+                                               Text="{Binding Source, StringFormat='[{0}]'}"
+                                               FontFamily="{StaticResource MonoFontFamily}"
+                                               Foreground="{StaticResource TextSecondary}"
+                                               Visibility="{Binding IsConsoleWide, RelativeSource={RelativeSource AncestorType={x:Type local:MainWindow}}, Converter={StaticResource BoolToVis}}"/>
+                                    <TextBlock Grid.Column="4" Margin="0,1,6,1" Text="{Binding Message}"
+                                               FontFamily="{StaticResource MonoFontFamily}" TextWrapping="Wrap"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="4" Margin="0,0,6,2"
+                                               Text="{Binding Converter={StaticResource LogText}, ConverterParameter=stack}"
+                                               TextWrapping="Wrap">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+                                                <Setter Property="Foreground" Value="{StaticResource TextMuted}"/>
+                                                <Style.Triggers>
+                                                    <Trigger Property="Text" Value="">
+                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                    </Trigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <Button x:Name="NewLinesButton" Visibility="Collapsed"
+                            HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,8" Padding="14,4"
+                            FontSize="11.5" Click="NewLines_Click"/>
+                </Grid>
+            </DockPanel>
+        </Border>
     </Grid>
 </Window>

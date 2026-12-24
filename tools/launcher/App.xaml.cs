@@ -239,6 +239,11 @@ namespace ZenLauncher
     {
         private const int DwmwaUseImmersiveDarkMode = 20;
         private const int DwmwaUseImmersiveDarkModeBefore20H1 = 19;
+        private const int DwmwaBorderColor = 34;
+        private const int DwmwaCaptionColor = 35;
+
+        // #0D0E11 canvas in COLORREF layout (0x00BBGGRR); ignored on Windows versions without DWM color attributes.
+        private const int CanvasColorRef = 0x00110E0D;
 
         [DllImport("dwmapi.dll", PreserveSig = true)]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int attributeValue, int attributeSize);
@@ -293,6 +298,20 @@ namespace ZenLauncher
                         ref enabled,
                         Marshal.SizeOf<int>());
                 }
+
+                int borderColor = CanvasColorRef;
+                _ = DwmSetWindowAttribute(
+                    handle,
+                    DwmwaBorderColor,
+                    ref borderColor,
+                    Marshal.SizeOf<int>());
+
+                int captionColor = CanvasColorRef;
+                _ = DwmSetWindowAttribute(
+                    handle,
+                    DwmwaCaptionColor,
+                    ref captionColor,
+                    Marshal.SizeOf<int>());
             }
             catch (DllNotFoundException)
             {
